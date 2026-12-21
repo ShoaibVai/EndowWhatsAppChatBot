@@ -21,7 +21,6 @@ const L = require(path.join(__dirname, '..', 'lib', 'leadstate.cjs'));
 const P = require(path.join(__dirname, '..', 'lib', 'profile.cjs'));
 const M = require(path.join(__dirname, '..', 'lib', 'matcher.cjs'));
 const LF = require(path.join(__dirname, '..', 'lib', 'leadforward.cjs'));
-const C = require(path.join(__dirname, '..', 'lib', 'calls.cjs'));
 const E = globalThis.EG.engine;
 
 // --- 1. Banglish/Bangla negation must beat the echoed test name -------------
@@ -204,36 +203,10 @@ test('intake: a month with a past year is rejected (fallback asks the year)', ()
   assert.strictEqual(res.rejected.some((r) => r.field === 'intake' && r.reason === 'past_intake'), true);
 });
 
-// --- 8. Calls are never answered -------------------------------------------
-test('calls: only call events are routed to the call branch', () => {
-  assert.strictEqual(C.isCallEvent('call.received'), true);
-  assert.strictEqual(C.isCallEvent('message'), false);
-});
-
-test('calls: payload is parsed into callId/from', () => {
-  const c = C.parseCall({ id: 'CALLID123', from: '880170009401@c.us', isVideo: false, timestamp: 1796190000 }, 0);
-  assert.strictEqual(c.callId, 'CALLID123');
-  assert.strictEqual(c.from, '880170009401@c.us');
-  assert.strictEqual(c.isVideo, false);
-});
-
-test('calls: reply refuses calls and points to the assigned counselor', () => {
-  const text = C.replyText({ counselorName: 'Nayeem Islam', counselorNumber: '01700000204' });
-  assert.match(text, /Calls to this number are not answered/);
-  assert.match(text, /এখানে মেসেজ করুন/);
-  assert.match(text, /Nayeem Islam — 01700000204/);
-});
-
-test('calls: reply without an assigned counselor asks the caller to write', () => {
-  const text = C.replyText({});
-  assert.match(text, /Write here and the assigned counselor will contact you/);
-  assert.doesNotMatch(text, /0190/);
-});
-
-test('calls: counselor numbers display as dialable local numbers', () => {
-  assert.strictEqual(C.dialable('+8801700000204'), '01700000204');
-  assert.strictEqual(C.dialable('01700000204'), '01700000204');
-});
+// --- 8. (removed) incoming-call auto-decline -------------------------------
+// The call feature was removed on request: WAHA no longer posts call events,
+// EG · 01 has no call branch, and lib/calls.cjs is gone. tests/hardening.test.cjs
+// pins the removal.
 
 // --- 9. Packed intake: all remaining questions in one message + example ----
 const G = require(path.join(__dirname, '..', 'lib', 'greeting.cjs'));

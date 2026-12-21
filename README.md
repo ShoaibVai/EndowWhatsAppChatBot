@@ -7,7 +7,7 @@ Built for **Endow Global Education**'s South Korea admissions desk. It collects 
 [![n8n](https://img.shields.io/badge/n8n-3.4.1-EA4B71?logo=n8n&logoColor=white)](https://n8n.io)
 [![WAHA](https://img.shields.io/badge/WAHA-WhatsApp%20gateway-25D366?logo=whatsapp&logoColor=white)](https://waha.dev)
 [![Postgres](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org)
-[![Tests](https://img.shields.io/badge/tests-505%20passing-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/tests-501%20passing-2ea043)](#testing)
 [![License](https://img.shields.io/badge/license-not%20specified-lightgrey)](#)
 
 > **Demo data notice:** the repository ships with **fictional** counselors, phone numbers and hostnames (`nusrat@example.com`, `n8n.example.com`, `203.0.113.10`). Real production values and secrets are never committed — see [Demo data & privacy](#demo-data--privacy).
@@ -154,7 +154,7 @@ schemas/             JSON schemas for extraction, reply, eligibility, assignment
 docs/                21 design, operations and runbook documents
 scripts/             PowerShell helpers: import workflows, run setup, simulate inbound, VPS ops
 tools/               build / verify / deploy / mock-AI / fixture harness / training scripts
-tests/               505 node:test unit tests + fixtures (transcripts/reports are generated locally)
+tests/               501 node:test unit tests + fixtures (transcripts/reports are generated locally)
 db/                  Postgres mirror generator and migration notes
 docker-compose.yml   full stack: Caddy, n8n + worker (queue mode), WAHA, Redis, Postgres
 ```
@@ -321,7 +321,7 @@ See [docs/ai-contracts.md](docs/ai-contracts.md).
 ## Testing
 
 ```powershell
-npm test          # 505 deterministic unit tests (node:test, no network)
+npm test          # 501 deterministic unit tests (node:test, no network)
 npm run verify    # validates all 13 workflow JSON files and 338 templates
 npm run build     # regenerates n8n/workflows/*.json from lib/ + data/ + tools/build-workflows.mjs
 npm run check     # build + verify + test

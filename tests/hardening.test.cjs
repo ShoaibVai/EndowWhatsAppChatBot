@@ -263,6 +263,27 @@ test('admin portal_sync reads the assigned status the assign workflow writes', (
   assert.ok(!conds.some((c) => c.keyValue === 'active'));
 });
 
+// ---- incoming-call feature removed -----------------------------------------
+test('the call auto-decline feature is gone from EG · 01, the WAHA hook and lib', () => {
+  const w = wf('eg-01-inbound.json');
+  const removed = ['IF Call', 'Get Call Student', 'Get Call Counselor', 'Build Call Reply', 'IF Call Dry',
+    'Call Dry Run', 'Reject Call', 'Check Reject', 'Send Call Reply', 'Check Call Send', 'Call Result',
+    'Log Call In', 'Log Call Reply'];
+  for (const n of removed) assert.ok(!w.nodes.some((x) => x.name === n), `node ${n} must be removed`);
+  assert.ok(!w.connections['Init'].main[0].some((c) => c.node === 'IF Call'));
+  assert.ok(!/call\.received|EG\.calls/.test(js('eg-01-inbound.json', 'Init')), 'Init must not branch on call events');
+  const init = runCode('eg-01-inbound.json', 'Init', {
+    env: { WEBHOOK_SHARED_SECRET: 's3cret' },
+    json: { headers: { 'x-eg-token': 's3cret' }, body: { event: 'call.received', payload: { id: 'CALL1', from: '880170009401@c.us' } } }
+  });
+  assert.equal(init.length, 0, 'a call event must be ignored, not answered');
+  const compose = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.yml'), 'utf8');
+  const m = compose.match(/WHATSAPP_HOOK_EVENTS:\s*(\S+)/);
+  assert.ok(m, 'WHATSAPP_HOOK_EVENTS present');
+  assert.ok(!/call\.received/.test(m[1]), 'WAHA must not post call.received any more');
+  assert.ok(!fs.existsSync(path.join(__dirname, '..', 'lib', 'calls.cjs')), 'lib/calls.cjs is removed');
+});
+
 // ---- execution data --------------------------------------------------------
 test('successful executions are not saved for any workflow', () => {
   for (const f of fs.readdirSync(WF_DIR).filter((x) => x.endsWith('.json'))) {

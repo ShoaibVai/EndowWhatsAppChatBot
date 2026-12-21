@@ -242,7 +242,7 @@ services:
       # `message` = inbound user messages; `message.any` = detects an agent
       # replying from the phone (fromMe + source=app) so the bot can go quiet;
       # `session.status` = FAILED/STOPPED + reachout-timelock/capping signals.
-      WHATSAPP_HOOK_EVENTS: message,message.any,call.received,session.status
+      WHATSAPP_HOOK_EVENTS: message,message.any,session.status
       WHATSAPP_HOOK_CUSTOM_HEADERS: X-EG-Token:${WEBHOOK_SHARED_SECRET:?set WEBHOOK_SHARED_SECRET in .env}
       WHATSAPP_HOOK_RETRIES_POLICY: exponential
       WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: "2"

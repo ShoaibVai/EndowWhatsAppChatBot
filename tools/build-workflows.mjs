@@ -66,7 +66,6 @@ const MODULE_DEPS = {
   voice: ['util', 'profile', 'kb', 'leadstate', 'greeting', 'voice'],
   outbound: ['util', 'profile', 'kb', 'leadstate', 'greeting', 'voice', 'outbound'],
   notify: ['util', 'notify'],
-  calls: ['util', 'calls'],
   greeting: ['util', 'greeting'],
   leadforward: ['util', 'leadforward'],
   sheetsync: ['sheetsync'],
@@ -525,13 +524,11 @@ WAHA posts here. The Webhook node answers **200 immediately**
   phone. The conversation is paused and the AI goes quiet.
 * User messages are handed to \`EG · 02 Orchestrator\` through an internal
   webhook protected by \`X-EG-Token\`.
-* \`call.received\` is never answered: WAHA rejects the call and the caller
-  gets a bilingual "please write here / contact your counselor" message.
 * Presence (\`sendSeen\`, \`startTyping\`) is cosmetic; failure never blocks.
 
 Set the same secret in WAHA's custom header and in \`WEBHOOK_SHARED_SECRET\`.`),
     webhook('Inbound Webhook', [40, 560], 'eg-inbound', 'onReceived', 'eg-inbound'),
-    code('Init', [280, 560], ['calls'], `const expected = String($env.WEBHOOK_SHARED_SECRET || '');
+    code('Init', [280, 560], ['util'], `const expected = String($env.WEBHOOK_SHARED_SECRET || '');
 const h = $json.headers || {};
 const got = String(h['x-eg-token'] || h['X-EG-Token'] || '');
 if (!(expected.length > 0 && EG.util.safeEqual(got, expected))) {
@@ -554,12 +551,6 @@ const media = p.media || {};
 const mediaUrl = String(media.url || p.mediaUrl || '');
 const mimetype = String(media.mimetype || p.mimetype || '');
 
-if (event === 'call.received') {
-  // Calls are never answered: reject immediately and reply with the policy.
-  const call = EG.calls.parseCall(p, Date.now());
-  if (!call.callId || !call.from || call.isGroup) return [];
-  return [{ json: Object.assign({ kind: 'call' }, call) }];
-}
 if (event === 'message.any') {
   if (fromMe && source !== 'api' && chatId) return [{ json: { kind: 'takeover', chatId, text, waId, ts, source } }];
   return [];
@@ -940,152 +931,6 @@ return [{ json: {
       bodyExpression: "={{ JSON.stringify($('Media Plan').first().json.call) }}",
       timeout: '={{ Number($env.EG_ORCH_TIMEOUT_MS || 12000) }}',
       ignoreErrors: true
-    }),
-
-    // --- incoming calls ---------------------------------------------------
-    // WhatsApp calls to the business number are never answered. The call is
-    // rejected through WAHA and the caller gets one short bilingual message:
-    // write here instead, and use the assigned counselor's number.
-    ifNode('IF Call', [520, 1020], '={{ $json.kind }}', EQ, 'call'),
-    dtGet('Get Call Student', [760, 1020], 'eg_students', [
-      { keyName: 'student_id', condition: 'eq', keyValue: '={{ $("Init").first().json.from }}' }
-    ], { returnAll: false, limit: 1 }),
-    dtGet('Get Call Counselor', [1000, 1020], 'eg_counselors', [
-      { keyName: 'counselor_id', condition: 'eq', keyValue: '={{ $("Get Call Student").first().json.assigned_counselor_id }}' }
-    ], { returnAll: false, limit: 1 }),
-    code('Build Call Reply', [1240, 1020], ['calls'], `const init = $('Init').first().json;
-let s = {};
-try { s = $('Get Call Student').first().json || {}; } catch (e) { s = {}; }
-let c = {};
-try { c = $('Get Call Counselor').first().json || {}; } catch (e) { c = {}; }
-const assigned = String(s.assigned_counselor_id || '');
-// A data-table get passes the previous item through when nothing matches.
-const matched = assigned.length > 0 && String(c.counselor_id || '') === assigned;
-const counselorName = matched ? String(c.name || '') : '';
-const counselorNumber = matched ? String(c.wa_number || c.phone || '') : '';
-return [{ json: {
-  callId: String(init.callId || ''),
-  from: String(init.from || ''),
-  isVideo: init.isVideo === true,
-  text: EG.calls.replyText({ counselorName: counselorName, counselorNumber: counselorNumber }),
-  counselor_id: assigned,
-  counselor_name: counselorName,
-  counselor_number: counselorNumber
-} }];`),
-    ifNode('IF Call Dry', [1480, 1020], '={{ String($env.EG_DRY_RUN || "false") === "true" }}', TRUE),
-    code('Call Dry Run', [1720, 920], [], `return [{ json: { sent: false, dry_run: true, error: '' } }];`),
-    http('Reject Call', [1720, 1120], {
-      url: 'http://waha:3000/api/default/calls/reject',
-      headers: { 'X-Api-Key': '={{ $env.WAHA_API_KEY }}' },
-      bodyExpression: "={{ JSON.stringify({ from: $('Build Call Reply').first().json.from, id: $('Build Call Reply').first().json.callId }) }}",
-      timeout: 8000,
-      ignoreErrors: true
-    }),
-    code('Check Reject', [1960, 1120], [], `function unwrap(v) {
-  if (Array.isArray(v)) return v.length ? v[0] : {};
-  if (v && v.body !== undefined) return v.body;
-  return v || {};
-}
-const raw = unwrap($json);
-const err = raw && raw.error ? String(raw.error.message || raw.error) : '';
-return [{ json: { rejected: !err, error: err.slice(0, 300) } }];`),
-    http('Send Call Reply', [2200, 1120], {
-      url: 'http://waha:3000/api/sendText',
-      headers: { 'X-Api-Key': '={{ $env.WAHA_API_KEY }}' },
-      bodyExpression: "={{ JSON.stringify({ session: 'default', chatId: $('Build Call Reply').first().json.from, text: $('Build Call Reply').first().json.text }) }}",
-      timeout: 10000,
-      ignoreErrors: true
-    }),
-    code('Check Call Send', [2440, 1120], [], `function unwrap(v) {
-  if (Array.isArray(v)) return v.length ? v[0] : {};
-  if (v && v.body !== undefined) return v.body;
-  return v || {};
-}
-const raw = unwrap($json);
-const err = raw && raw.error ? String(raw.error.message || raw.error) : '';
-return [{ json: { sent: !err, dry_run: false, error: err.slice(0, 300) } }];`),
-    code('Call Result', [2680, 1020], [], `const plan = $('Build Call Reply').first().json;
-let rej = null;
-try { rej = $('Check Reject').first().json; } catch (e) { rej = null; }
-let res = null;
-try { res = $('Call Dry Run').first().json; } catch (e) { res = null; }
-if (!res) { try { res = $('Check Call Send').first().json; } catch (e) { res = null; } }
-const rejected = rej ? rej.rejected === true : false;
-const sent = res ? res.sent === true : false;
-const dry = res ? res.dry_run === true : false;
-const now = Date.now();
-const inRow = {
-  message_id: String(plan.callId || ('call-' + now)),
-  conversation_id: String(plan.from || ''),
-  student_id: String(plan.from || ''),
-  direction: 'in',
-  kind: 'call',
-  body: (plan.isVideo ? 'Incoming video call' : 'Incoming voice call') + ' — auto-declined',
-  body_hash: '',
-  status: dry ? 'dry_run' : (rejected ? 'declined' : 'decline_failed'),
-  spam_score: 0,
-  template_id: '',
-  ai_mode: 'call',
-  error: dry ? '' : ((rej && rej.error) || ''),
-  wa_timestamp_ms: now,
-  created_ms: now,
-  execution_id: String($execution.id || ''),
-  meta_json: JSON.stringify({ call: true, counselor: plan.counselor_id || '' })
-};
-const outRow = {
-  message_id: 'call-reply-' + String(plan.callId || now),
-  conversation_id: String(plan.from || ''),
-  student_id: String(plan.from || ''),
-  direction: 'out',
-  kind: 'call_reply',
-  body: String(plan.text || ''),
-  body_hash: '',
-  status: dry ? 'dry_run' : (sent ? 'sent' : 'failed'),
-  spam_score: 0,
-  template_id: '',
-  ai_mode: 'call',
-  error: dry ? '' : ((res && res.error) || ''),
-  wa_timestamp_ms: now,
-  created_ms: now + 1,
-  execution_id: String($execution.id || ''),
-  meta_json: JSON.stringify({ counselor: plan.counselor_id || '' })
-};
-return [{ json: { inRow: inRow, outRow: outRow } }];`),
-    dtInsert('Log Call In', [2920, 940], 'eg_messages', {
-      message_id: '={{ $json.inRow.message_id }}',
-      conversation_id: '={{ $json.inRow.conversation_id }}',
-      student_id: '={{ $json.inRow.student_id }}',
-      direction: '={{ $json.inRow.direction }}',
-      kind: '={{ $json.inRow.kind }}',
-      body: '={{ $json.inRow.body }}',
-      body_hash: '={{ $json.inRow.body_hash }}',
-      status: '={{ $json.inRow.status }}',
-      spam_score: '={{ $json.inRow.spam_score }}',
-      template_id: '={{ $json.inRow.template_id }}',
-      ai_mode: '={{ $json.inRow.ai_mode }}',
-      error: '={{ $json.inRow.error }}',
-      wa_timestamp_ms: '={{ $json.inRow.wa_timestamp_ms }}',
-      created_ms: '={{ $json.inRow.created_ms }}',
-      execution_id: '={{ $json.inRow.execution_id }}',
-      meta_json: '={{ $json.inRow.meta_json }}'
-    }),
-    dtInsert('Log Call Reply', [2920, 1100], 'eg_messages', {
-      message_id: '={{ $json.outRow.message_id }}',
-      conversation_id: '={{ $json.outRow.conversation_id }}',
-      student_id: '={{ $json.outRow.student_id }}',
-      direction: '={{ $json.outRow.direction }}',
-      kind: '={{ $json.outRow.kind }}',
-      body: '={{ $json.outRow.body }}',
-      body_hash: '={{ $json.outRow.body_hash }}',
-      status: '={{ $json.outRow.status }}',
-      spam_score: '={{ $json.outRow.spam_score }}',
-      template_id: '={{ $json.outRow.template_id }}',
-      ai_mode: '={{ $json.outRow.ai_mode }}',
-      error: '={{ $json.outRow.error }}',
-      wa_timestamp_ms: '={{ $json.outRow.wa_timestamp_ms }}',
-      created_ms: '={{ $json.outRow.created_ms }}',
-      execution_id: '={{ $json.outRow.execution_id }}',
-      meta_json: '={{ $json.outRow.meta_json }}'
     })
   ];
 
@@ -1097,20 +942,6 @@ return [{ json: { inRow: inRow, outRow: outRow } }];`),
     ['Init', 'IF Takeover'],
     ['Init', 'IF Session'],
     ['Init', 'IF Media'],
-    ['Init', 'IF Call'],
-    ['IF Call', 'Get Call Student', 0],
-    ['Get Call Student', 'Get Call Counselor'],
-    ['Get Call Counselor', 'Build Call Reply'],
-    ['Build Call Reply', 'IF Call Dry'],
-    ['IF Call Dry', 'Call Dry Run', 0],
-    ['IF Call Dry', 'Reject Call', 1],
-    ['Reject Call', 'Check Reject'],
-    ['Check Reject', 'Send Call Reply'],
-    ['Send Call Reply', 'Check Call Send'],
-    ['Call Dry Run', 'Call Result'],
-    ['Check Call Send', 'Call Result'],
-    ['Call Result', 'Log Call In'],
-    ['Call Result', 'Log Call Reply'],
     ['IF User', 'Get Existing Message', 0],
     ['Get Existing Message', 'IF Already Handled'],
     ['IF Already Handled', 'Persist Inbound', 1],

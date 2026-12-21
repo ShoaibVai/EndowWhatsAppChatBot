@@ -264,6 +264,20 @@ rely on `ai_paused` for two unrelated meanings (human takeover vs shift).
   forwarding are unchanged: off-shift leads still forward automatically.
 - `EG_DUTY_HOURS_ENABLED=false` restores the pre-D-20 behaviour.
 
+## D-23 - Incoming-call auto-decline removed (2026-12-21)
+
+**Date:** 2026-12-21
+**Status:** accepted (product request)
+
+**Change:** the bot no longer rejects incoming WhatsApp calls and no longer sends the
+"calls to this number are not answered" message. Removed from `EG · 01 Inbound`: the
+`call.received` branch in `Init` and the 13 call nodes (`IF Call` … `Log Call Reply`).
+`lib/calls.cjs` is deleted, and `docker-compose.yml` drops `call.received` from
+`WHATSAPP_HOOK_EVENTS`, so WAHA stops posting call events entirely. A call now simply
+goes unanswered in WhatsApp (no auto-decline, no log row in `eg_messages`).
+`tests/hardening.test.cjs` pins the removal. Rollback: restore from the pre-change
+backup and redeploy; re-add `call.received` to `WHATSAPP_HOOK_EVENTS`.
+
 ## D-22 - Hardening pass from the end-to-end review (2026-12-21)
 
 **Date:** 2026-12-21
