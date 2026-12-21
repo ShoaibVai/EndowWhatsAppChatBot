@@ -1,0 +1,603 @@
+{
+  "name": "EG · 08 Ops",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EG · 08 Ops — set as the Error Workflow\n\nSelect this workflow in **Workflow settings → Error Workflow** on every\nruntime workflow. Unhandled failures are written to `eg_messages`\n(`conversation_id = __ops__`) and, if `EG_OPS_WEBHOOK_URL` is set, posted to\nSlack/Teams/anything that accepts JSON.\n\nNo automatic retry: an error is reported, not multiplied.",
+        "width": 620,
+        "height": 340,
+        "color": 4
+      },
+      "id": "e99285b7-eb0b-568b-bb87-50f8576ca122",
+      "name": "Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        40,
+        20
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "c53fcaca-c271-5d3e-852f-9ffa5bf52360",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        40,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst p = $json || {};\nconst exec = p.execution || {};\nconst wf = p.workflow || {};\nconst err = p.error || {};\nconst now = Date.now();\nconst message = String(wf.name || 'workflow') + ' failed' + (exec.id ? ' (execution ' + exec.id + ')' : '');\nconst errorText = String((err && (err.message || err)) || '').slice(0, 1000);\nconst nodeName = String((err.node && err.node.name) || (p.node && p.node.name) || '').slice(0, 160);\nconst alertKey = EG.util.hash(String(wf.name || 'workflow') + '|' + errorText.slice(0, 120));\nconst row = {\n  message_id: 'err-' + (exec.id || now),\n  conversation_id: '__ops__',\n  student_id: '',\n  direction: 'system',\n  kind: 'error',\n  body: message.slice(0, 4000),\n  body_hash: EG.util.hash(message + '|' + errorText),\n  status: 'error',\n  spam_score: 0,\n  template_id: '',\n  ai_mode: 'system',\n  error: errorText,\n  wa_timestamp_ms: now,\n  created_ms: now,\n  execution_id: String(exec.id || ''),\n  // Redacted on purpose: workflow, execution, node and message only. No stack,\n  // no request body and no personal data reaches the ops table.\n  meta_json: JSON.stringify({ workflow: wf.name || '', execution: exec.id || '', node: nodeName, alert_key: alertKey }).slice(0, 2000)\n};\nreturn [{ json: { row, alert: message + (errorText ? ': ' + errorText : ''), alert_key: alertKey } }];"
+      },
+      "id": "d37c512b-5f24-5f15-9a3d-d94cf2fe81a4",
+      "name": "Build Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_messages"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "conversation_id",
+              "condition": "eq",
+              "keyValue": "__ops__"
+            },
+            {
+              "keyName": "kind",
+              "condition": "eq",
+              "keyValue": "error"
+            },
+            {
+              "keyName": "created_ms",
+              "condition": "gte",
+              "keyValue": "={{ Date.now() - 900000 }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 500,
+        "orderBy": true,
+        "orderByColumn": "created_ms",
+        "orderByDirection": "DESC"
+      },
+      "id": "2a3298be-b8ef-5e5a-9b49-679c27272751",
+      "name": "Get Recent Errors",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        520,
+        400
+      ],
+      "alwaysOutputData": true,
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst ev = $('Build Event').first().json;\nlet rows = [];\ntry { rows = $input.all().map((i) => i.json); } catch (e) { rows = []; }\nconst key = ev.alert_key;\nlet prior = 0;\nfor (const r of rows) {\n  if (!r || !r.message_id || r.message_id === ev.row.message_id) continue;\n  let m = {};\n  try { m = JSON.parse(r.meta_json || '{}') || {}; } catch (e) { m = {}; }\n  if (m.alert_key === key) prior++;\n}\nconst total = prior + 1;\nconst notify = prior === 0 || (total % 10) === 0;\nconst suffix = notify && prior > 0 ? ' [x' + prior + ' suppressed]' : '';\nlet meta = {};\ntry { meta = JSON.parse(ev.row.meta_json || '{}') || {}; } catch (e) { meta = {}; }\nmeta.alert_key = key;\nmeta.occurrence = total;\nmeta.notified = notify;\nconst row = Object.assign({}, ev.row, { meta_json: JSON.stringify(meta).slice(0, 2000) });\nreturn [{ json: {\n  alert: String(ev.alert || '') + suffix,\n  alert_key: key,\n  notify,\n  prior,\n  occurrence: total,\n  row\n} }];"
+      },
+      "id": "b2298d5e-32cf-5629-b348-e4b6a4565465",
+      "name": "Alert Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "dc4755b9-c5f3-5bb4-b7f1-3da590f96ac2",
+              "leftValue": "={{ $json.notify }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9ddaaa0f-cf3d-5284-b51a-a77771e5087a",
+      "name": "IF Alert Notify",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1000,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c5763dfb-f437-5350-b6d6-5d951416928e",
+              "leftValue": "={{ !!$env.EG_OPS_WEBHOOK_URL }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "46ae4ab5-f047-52e1-8b8a-fc5a95835fa3",
+      "name": "IF Primary URL",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1240,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.EG_OPS_WEBHOOK_URL }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 20000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $(\"Alert Plan\").first().json.alert }) }}"
+      },
+      "id": "acf26aaa-eaba-56dc-9863-cc406bac575c",
+      "name": "Notify Primary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        260
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "64e4cb7d-92f3-53db-a97e-70ff227a0d7d",
+              "leftValue": "={{ !!$env.EG_OPS_ALERT_URL }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b1a51732-016a-51d2-a822-fff3e92a7ae9",
+      "name": "IF Secondary URL",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1240,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.EG_OPS_ALERT_URL }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 20000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $(\"Alert Plan\").first().json.alert }) }}"
+      },
+      "id": "f16cf942-6dee-5213-bf27-99e48381cb90",
+      "name": "Notify Secondary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        460
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_messages"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "message_id": "={{ $(\"Alert Plan\").first().json.row.message_id }}",
+            "conversation_id": "={{ $(\"Alert Plan\").first().json.row.conversation_id }}",
+            "student_id": "={{ $(\"Alert Plan\").first().json.row.student_id }}",
+            "direction": "={{ $(\"Alert Plan\").first().json.row.direction }}",
+            "kind": "={{ $(\"Alert Plan\").first().json.row.kind }}",
+            "body": "={{ $(\"Alert Plan\").first().json.row.body }}",
+            "body_hash": "={{ $(\"Alert Plan\").first().json.row.body_hash }}",
+            "status": "={{ $(\"Alert Plan\").first().json.row.status }}",
+            "spam_score": "={{ $(\"Alert Plan\").first().json.row.spam_score }}",
+            "template_id": "={{ $(\"Alert Plan\").first().json.row.template_id }}",
+            "ai_mode": "={{ $(\"Alert Plan\").first().json.row.ai_mode }}",
+            "error": "={{ $(\"Alert Plan\").first().json.row.error }}",
+            "wa_timestamp_ms": "={{ $(\"Alert Plan\").first().json.row.wa_timestamp_ms }}",
+            "created_ms": "={{ $(\"Alert Plan\").first().json.row.created_ms }}",
+            "execution_id": "={{ $(\"Alert Plan\").first().json.row.execution_id }}",
+            "meta_json": "={{ $(\"Alert Plan\").first().json.row.meta_json }}"
+          },
+          "schema": [
+            {
+              "id": "message_id",
+              "displayName": "message_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "conversation_id",
+              "displayName": "conversation_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "student_id",
+              "displayName": "student_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "direction",
+              "displayName": "direction",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "body_hash",
+              "displayName": "body_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "spam_score",
+              "displayName": "spam_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "template_id",
+              "displayName": "template_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ai_mode",
+              "displayName": "ai_mode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "error",
+              "displayName": "error",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "wa_timestamp_ms",
+              "displayName": "wa_timestamp_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "created_ms",
+              "displayName": "created_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "execution_id",
+              "displayName": "execution_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "meta_json",
+              "displayName": "meta_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {
+          "optimizeBulk": false
+        }
+      },
+      "id": "dbfc9a37-0158-5d01-a258-356b37be7222",
+      "name": "Log Error",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        460
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: true } }];"
+      },
+      "id": "8642ca56-aed9-5eca-968f-fba0a7d02242",
+      "name": "Ops Done",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        460
+      ]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Build Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Event": {
+      "main": [
+        [
+          {
+            "node": "Get Recent Errors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Recent Errors": {
+      "main": [
+        [
+          {
+            "node": "Alert Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Plan": {
+      "main": [
+        [
+          {
+            "node": "IF Alert Notify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Alert Notify": {
+      "main": [
+        [
+          {
+            "node": "IF Primary URL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Primary URL": {
+      "main": [
+        [
+          {
+            "node": "Notify Primary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Secondary URL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Primary": {
+      "main": [
+        [
+          {
+            "node": "IF Secondary URL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Secondary URL": {
+      "main": [
+        [
+          {
+            "node": "Notify Secondary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Secondary": {
+      "main": [
+        [
+          {
+            "node": "Log Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Error": {
+      "main": [
+        [
+          {
+            "node": "Ops Done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Dhaka",
+    "saveDataSuccessExecution": "none",
+    "saveExecutionProgress": false,
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "endow-kr"
+  },
+  "tags": []
+}

@@ -1,0 +1,2094 @@
+{
+  "name": "EG · 09 Admin",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EG · 09 Admin — secret webhook\n\n`POST /webhook/eg-admin` with header `X-EG-Admin-Token`.\n\nBody:\n```json\n{ \"command\": \"pause|resume|close|status|assign|portal_sync\", \"chatId\": \"...\", \"counselorId\": \"...\", \"note\": \"...\" }\n```\n\n`assign` is an explicit human override: it bypasses the lock and the normal\nqueue. Use it for a manager decision, not for normal traffic.\n\n`portal_sync` re-sends the current profile to the CRM through EG · 10 and\nreturns the receiver's status.",
+        "width": 620,
+        "height": 360,
+        "color": 4
+      },
+      "id": "e99285b7-eb0b-568b-bb87-50f8576ca122",
+      "name": "Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        40,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "eg-admin",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "cadcf717-627e-5cdb-bb82-c336d650f20e",
+      "name": "Admin Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        40,
+        420
+      ],
+      "webhookId": "eg-admin"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst expected = String($env.EG_ADMIN_TOKEN || '');\nconst h = $json.headers || {};\nconst got = String(h['x-eg-admin-token'] || h['X-EG-Admin-Token'] || '');\nconst authorized = expected.length > 0 && EG.util.safeEqual(got, expected);\nconst b = $json.body || {};\nreturn [{ json: {\n  authorized,\n  command: String(b.command || '').toLowerCase().trim(),\n  chatId: String(b.chatId || ''),\n  counselorId: String(b.counselorId || ''),\n  note: String(b.note || '')\n} }];"
+      },
+      "id": "cae9f842-310b-582f-a7e3-9db2ddcc8743",
+      "name": "Init",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "746b0945-2e4f-5207-8efa-aab023041a1e",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a8fcb2f7-b054-563f-acc1-bc5ffe22b5be",
+      "name": "IF Authorized",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { error: 'unauthorized' } }];"
+      },
+      "id": "e3f56bc0-fe57-5fcd-a0d3-4ace98469f4f",
+      "name": "Unauthorized",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "de333d5b-db7a-56c0-a323-c361ea49eeec",
+              "leftValue": "={{ $(\"Init\").first().json.command === \"status\" }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "89277949-45c7-5cd6-a5b0-c2c84f171323",
+      "name": "IF Status",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "53594ee2-c45e-5381-a964-d99aae31c809",
+              "leftValue": "={{ $(\"Init\").first().json.command === \"pause\" }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "74012bb2-5b06-5746-b172-ecfcf83eb3c1",
+      "name": "IF Pause",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8ba42122-a844-5b92-8c5b-464abe0b224b",
+              "leftValue": "={{ $(\"Init\").first().json.command === \"resume\" }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "97522766-9d6e-50fc-8796-37b268541d61",
+      "name": "IF Resume",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e6b55111-edbf-5de9-8e7c-245bb989d778",
+              "leftValue": "={{ $(\"Init\").first().json.command === \"close\" }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3cd83d87-299d-582c-bca7-c1272cac503b",
+      "name": "IF Close",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3bd5e87f-10b6-53dc-b902-e6d1aa8bbdde",
+              "leftValue": "={{ $(\"Init\").first().json.command === \"assign\" }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2d4555b0-cfad-5559-9974-d54f28f43db0",
+      "name": "IF Assign",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        1140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "85d52229-f612-5add-b8e6-331af99cb419",
+              "leftValue": "={{ $(\"Init\").first().json.command === \"portal_sync\" }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ac599d75-0dcc-53e9-adfb-bade28ffe037",
+      "name": "IF Portal Sync",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        1320
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { error: 'unknown_command' } }];"
+      },
+      "id": "f8aae45c-3806-5b3d-984b-aebaeabda068",
+      "name": "Unknown Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        1500
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_students"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "48433c8a-5580-5fd8-a4a0-b497e34851d7",
+      "name": "Get Portal Student",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1000,
+        1320
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_assignments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            },
+            {
+              "keyName": "status",
+              "condition": "eq",
+              "keyValue": "assigned"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "a47294f7-bb38-57a8-9785-3d91c024fbc5",
+      "name": "Get Portal Assignment",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        1320
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst init = $('Init').first().json;\nconst s = $('Get Portal Student').first().json || {};\nconst c = $('Get Admin Conversation').first().json || {};\nconst a = $('Get Portal Assignment').first().json || {};\nif (!s.student_id) return [{ json: { ok: false, error: 'student_not_found', command: 'portal_sync', chatId: init.chatId } }];\nreturn [{ json: {\n  student: s,\n  conversation: c,\n  eligibility: EG.util.parseJsonObject(s.eligibility_json, {}),\n  assignment: a,\n  counselor: { name: '' },\n  trigger: 'admin_portal_sync'\n} }];"
+      },
+      "id": "88425dfb-ecb7-5fa2-9356-e233e0b791e2",
+      "name": "Build Portal Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        1320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.EG_INTERNAL_BASE_URL + '/webhook/eg-lead-sync' }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 15000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-EG-Token",
+              "value": "={{ $env.EG_INTERNAL_TOKEN || $env.WEBHOOK_SHARED_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}"
+      },
+      "id": "6efef2b6-c70b-5a9c-a898-4a1d28555632",
+      "name": "Post Portal Sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1720,
+        1320
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nfunction unwrap(v) {\n  if (Array.isArray(v)) return v.length ? v[0] : {};\n  if (v && v.body !== undefined) return v.body;\n  return v || {};\n}\nconst d = unwrap($json);\nreturn [{ json: Object.assign({ command: 'portal_sync' }, d) }];"
+      },
+      "id": "26507141-df40-5f5a-a82f-dec82b45e0b8",
+      "name": "Portal Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        1320
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_conversations"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "conversation_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "61f36ca6-699a-5afe-b464-9e3a97b94515",
+      "name": "Get Admin Conversation",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1000,
+        420
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_students"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "7dd10251-1c78-5240-a3c8-8b05331db609",
+      "name": "Get Status Student",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        420
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\n// ===== lib/profile.cjs =====\n// ============================================================================\n//  Student profile: field schema, normalisation, merge rules, completeness.\n//  All business policy lives here, never in a prompt or a workflow node.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n  const U = EG.util;\n\n  const PROGRAMS = ['EAP', 'KLP', 'BACHELOR', 'MASTER', 'PHD'];\n\n  // The bot now collects a small, fixed intake regardless of programme:\n  // name, date of birth, last completed education + result, language\n  // proficiency and (for LID chats) a phone number. `program` no longer\n  // changes what is required.\n  const CORE_REQUIRED = [\n    'full_name', 'date_of_birth', 'highest_education', 'graduation_year',\n    'gpa', 'gpa_scale', 'english_test', 'english_score'\n  ];\n  const PROGRAM_FIELDS = {\n    EAP: { required: CORE_REQUIRED, optional: ['phone', 'email', 'city'] },\n    KLP: { required: CORE_REQUIRED, optional: ['phone', 'email', 'city'] },\n    BACHELOR: { required: CORE_REQUIRED, optional: ['phone', 'email', 'city', 'backlogs'] },\n    MASTER: { required: CORE_REQUIRED, optional: ['phone', 'email', 'city', 'backlogs', 'work_years'] },\n    PHD: { required: CORE_REQUIRED, optional: ['phone', 'email', 'city', 'publications', 'work_years'] }\n  };\n\n  const PRIORITY = [\n    'full_name', 'date_of_birth', 'highest_education', 'graduation_year', 'gpa',\n    'gpa_scale', 'english_test', 'english_score', 'phone', 'email', 'city',\n    'preferred_name', 'korean_level', 'backlogs', 'research_area', 'work_years',\n    'portfolio_url', 'publications', 'budget_usd', 'sponsor', 'passport_status'\n  ];\n\n  function def(key, type, extra) {\n    return Object.assign({ key: key, type: type, priority: PRIORITY.indexOf(key) }, extra || {});\n  }\n\n  const FIELD_DEFS = {\n    student_id: def('student_id', 'string', { sensitive: false }),\n    wa_chat_id: def('wa_chat_id', 'string'),\n    full_name: def('full_name', 'string', { label: 'full name', max: 80 }),\n    preferred_name: def('preferred_name', 'string', { label: 'preferred name', max: 40, optional: true }),\n    date_of_birth: def('date_of_birth', 'date', { label: 'date of birth' }),\n    current_country: def('current_country', 'string', { label: 'current country', optional: true }),\n    city: def('city', 'string', { label: 'city', optional: true }),\n    phone: def('phone', 'string', { label: 'phone number', sensitive: true, optional: true }),\n    email: def('email', 'string', { label: 'email', sensitive: true, optional: true }),\n    highest_education: def('highest_education', 'string', { label: 'highest education' }),\n    graduation_year: def('graduation_year', 'number', { label: 'graduation year', min: 1950, max: 2100 }),\n    gpa: def('gpa', 'number', { label: 'GPA', min: 0, max: 100 }),\n    gpa_scale: def('gpa_scale', 'number', { label: 'GPA scale', min: 1, max: 100 }),\n    gpa_normalized: def('gpa_normalized', 'number', { label: 'GPA (4.0 scale)' }),\n    backlogs: def('backlogs', 'number', { label: 'backlogs', min: 0, max: 60, optional: true }),\n    english_test: def('english_test', 'string', { label: 'English test', enum: ['IELTS', 'TOEFL', 'PTE', 'Duolingo', 'Cambridge', 'none', 'plan', 'other'] }),\n    english_score: def('english_score', 'number', { label: 'English score', min: 0, max: 160 }),\n    korean_test: def('korean_test', 'string', { label: 'Korean test', enum: ['TOPIK', 'none', 'plan', 'other'] }),\n    korean_level: def('korean_level', 'string', { label: 'Korean level' }),\n    target_program: def('target_program', 'string', { label: 'program', enum: PROGRAMS }),\n    target_intake: def('target_intake', 'string', { label: 'intake' }),\n    target_universities: def('target_universities', 'array', { label: 'target universities', optional: true }),\n    budget_usd: def('budget_usd', 'number', { label: 'budget (USD)', min: 0, optional: true }),\n    sponsor: def('sponsor', 'string', { label: 'sponsor', optional: true }),\n    passport_status: def('passport_status', 'string', { label: 'passport status', optional: true }),\n    documents_status: def('documents_status', 'object', { label: 'documents', optional: true }),\n    work_years: def('work_years', 'number', { label: 'years of work experience', min: 0, max: 50, optional: true }),\n    research_area: def('research_area', 'string', { label: 'research area', optional: true }),\n    publications: def('publications', 'number', { label: 'publications', min: 0, max: 200, optional: true }),\n    portfolio_url: def('portfolio_url', 'string', { label: 'portfolio link', optional: true }),\n    interview_ready: def('interview_ready', 'boolean', { label: 'interview readiness', optional: true }),\n    profile_json: def('profile_json', 'string'),\n    completeness: def('completeness', 'number'),\n    eligibility_status: def('eligibility_status', 'string'),\n    eligibility_json: def('eligibility_json', 'string'),\n    assigned_counselor_id: def('assigned_counselor_id', 'string'),\n    assignment_status: def('assignment_status', 'string'),\n    created_at: def('created_at', 'string'),\n    updated_at: def('updated_at', 'string'),\n    version: def('version', 'number')\n  };\n\n  const EDU_LEVELS = ['ssc', 'hsc', 'bachelor', 'masters', 'phd', 'diploma', 'other'];\n  const EDU_COLUMNS = [];\n  for (const k of EDU_LEVELS) EDU_COLUMNS.push(k + '_year', k + '_gpa', k + '_scale');\n\n  const COLUMNS = [\n    'student_id', 'wa_chat_id', 'full_name', 'preferred_name', 'date_of_birth',\n    'current_country', 'city', 'phone', 'email', 'highest_education',\n    'last_education', 'education_branch', 'program_eligibility', 'eligible_programs',\n    'programme_field', 'study_gap_years',\n    'graduation_year', 'gpa', 'gpa_scale', 'gpa_normalized'\n  ].concat(EDU_COLUMNS).concat([\n    'backlogs', 'english_test',\n    'english_score', 'korean_test', 'korean_level', 'target_program', 'target_intake',\n    'target_universities', 'budget_usd', 'sponsor', 'passport_status', 'documents_status',\n    'profile_json', 'completeness', 'eligibility_status', 'eligibility_json',\n    'assigned_counselor_id', 'assignment_status', 'created_at', 'updated_at', 'version'\n  ]);\n\n  function defaultStudent(chatId, now) {\n    const t = now === undefined ? Date.now() : now;\n    const out = {\n      student_id: String(chatId || ''),\n      wa_chat_id: String(chatId || ''),\n      full_name: '',\n      preferred_name: '',\n      date_of_birth: '',\n      current_country: '',\n      city: '',\n      phone: '',\n      email: '',\n      highest_education: '',\n      last_education: '',\n      education_branch: '',\n      program_eligibility: '',\n      eligible_programs: '',\n      programme_field: '',\n      study_gap_years: null,\n      graduation_year: null,\n      gpa: null,\n      gpa_scale: null,\n      gpa_normalized: null,\n      backlogs: null,\n      english_test: '',\n      english_score: null,\n      korean_test: '',\n      korean_level: '',\n      target_program: '',\n      target_intake: '',\n      target_universities: [],\n      budget_usd: null,\n      sponsor: '',\n      passport_status: '',\n      documents_status: {},\n      completeness: 0,\n      eligibility_status: '',\n      eligibility_json: '',\n      assigned_counselor_id: '',\n      assignment_status: '',\n      created_at: U.iso(t),\n      updated_at: U.iso(t),\n      version: 0\n    };\n    for (const k of EDU_LEVELS) {\n      out[k + '_year'] = null;\n      out[k + '_gpa'] = null;\n      out[k + '_scale'] = null;\n    }\n    return out;\n  }\n\n  function deserializeStudent(row) {\n    const out = defaultStudent(row && (row.student_id || row.wa_chat_id), Date.now());\n    if (!row) return out;\n    const extras = U.parseJsonObject(row.profile_json, {});\n    Object.assign(out, extras);\n    for (const k of COLUMNS) {\n      if (row[k] !== undefined && row[k] !== null && row[k] !== '') out[k] = row[k];\n    }\n    out.student_id = U.str(row.student_id || row.wa_chat_id || out.student_id);\n    out.wa_chat_id = U.str(row.wa_chat_id || out.student_id);\n    out.target_universities = U.asArray(row.target_universities, []);\n    out.documents_status = U.parseJsonObject(row.documents_status, {});\n    for (const k of ['age', 'graduation_year', 'gpa', 'gpa_scale', 'gpa_normalized', 'study_gap_years', 'backlogs', 'english_score', 'budget_usd', 'completeness', 'version', 'work_years', 'publications']) {\n      if (out[k] !== null && out[k] !== '') out[k] = U.num(out[k], null);\n    }\n    for (const k of EDU_LEVELS) {\n      for (const suffix of ['year', 'gpa', 'scale']) {\n        const key = k + '_' + suffix;\n        if (out[key] !== null && out[key] !== '') out[key] = U.num(out[key], null);\n      }\n    }\n    out.gpa_normalized = out.gpa_normalized || normalizeGpa(out.gpa, out.gpa_scale).normalized;\n    if (!out.age && out.date_of_birth) out.age = U.ageFromDob(out.date_of_birth, Date.now());\n    return out;\n  }\n\n  function serializeStudent(student) {\n    const s = Object.assign({}, student);\n    const out = {};\n    for (const k of COLUMNS) out[k] = s[k];\n    out.student_id = U.str(s.student_id);\n    out.wa_chat_id = U.str(s.wa_chat_id || s.student_id);\n    out.target_universities = JSON.stringify(U.asArray(s.target_universities, []));\n    out.documents_status = JSON.stringify(U.parseJsonObject(s.documents_status, {}));\n    out.eligibility_json = typeof s.eligibility_json === 'string' ? s.eligibility_json : JSON.stringify(s.eligibility_json || {});\n    out.eligible_programs = typeof s.eligible_programs === 'string'\n      ? s.eligible_programs\n      : JSON.stringify(s.eligible_programs || []);\n    const extras = {};\n    for (const k of Object.keys(s)) {\n      if (!COLUMNS.includes(k) && k.indexOf('_') !== 0) extras[k] = s[k];\n    }\n    out.profile_json = JSON.stringify(extras);\n    out.graduation_year = U.int(s.graduation_year, null);\n    out.gpa = U.num(s.gpa, null);\n    out.gpa_scale = U.num(s.gpa_scale, null);\n    out.gpa_normalized = U.num(s.gpa_normalized, null);\n    out.study_gap_years = U.int(s.study_gap_years, null);\n    for (const k of EDU_LEVELS) {\n      out[k + '_year'] = U.int(s[k + '_year'], null);\n      out[k + '_gpa'] = U.num(s[k + '_gpa'], null);\n      out[k + '_scale'] = U.num(s[k + '_scale'], null);\n    }\n    out.backlogs = U.int(s.backlogs, null);\n    out.english_score = U.num(s.english_score, null);\n    out.budget_usd = U.num(s.budget_usd, null);\n    out.completeness = U.int(s.completeness, 0);\n    out.version = U.int(s.version, 0);\n    out.updated_at = U.iso();\n    out.created_at = s.created_at || U.iso();\n    for (const k of COLUMNS) {\n      if (out[k] === undefined) out[k] = (typeof s[k] === 'number') ? null : '';\n    }\n    return out;\n  }\n\n  function normalizeCountry(v) {\n    const s = U.normalizeText(v);\n    if (!s) return '';\n    const map = {\n      bd: 'Bangladesh', bangladesh: 'Bangladesh', ban: 'Bangladesh',\n      ind: 'India', india: 'India', in: 'India',\n      nep: 'Nepal', nepal: 'Nepal',\n      sl: 'Sri Lanka', 'sri lanka': 'Sri Lanka', lanka: 'Sri Lanka',\n      pak: 'Pakistan', pakistan: 'Pakistan',\n      korea: 'South Korea', 'south korea': 'South Korea', sk: 'South Korea', 'republic of korea': 'South Korea',\n      ph: 'Philippines', philippines: 'Philippines',\n      vn: 'Vietnam', vietnam: 'Vietnam',\n      my: 'Malaysia', malaysia: 'Malaysia',\n      cn: 'China', china: 'China',\n      jp: 'Japan', japan: 'Japan',\n      np: 'Nepal'\n    };\n    return map[s] || U.str(v);\n  }\n\n  function normalizeDob(v) {\n    let s = U.str(v);\n    if (!s) return '';\n    const bnDigits = '০১২৩৪৫৬৭৮৯';\n    s = s.replace(/[০-৯]/g, function (d) { return String(bnDigits.indexOf(d)); });\n    const bnMonths = {\n      'জানুয়ারি': 'january', 'জানুয়ারি': 'january',\n      'ফেব্রুয়ারি': 'february', 'ফেব্রুয়ারি': 'february',\n      'মার্চ': 'march',\n      'এপ্রিল': 'april',\n      'মে': 'may',\n      'জুন': 'june',\n      'জুলাই': 'july',\n      'আগস্ট': 'august', 'অগাস্ট': 'august',\n      'সেপ্টেম্বর': 'september',\n      'অক্টোবর': 'october',\n      'নভেম্বর': 'november',\n      'ডিসেম্বর': 'december'\n    };\n    for (const k of Object.keys(bnMonths)) {\n      if (s.indexOf(k) > -1) s = s.split(k).join(bnMonths[k]);\n    }\n    // Strip ordinal suffixes (12th, 1st, 2nd, 3rd) so \"12th July 2005\" works.\n    s = s.replace(/\\b(\\d+)(st|nd|rd|th)\\b/gi, '$1');\n    const iso = s.match(/\\b(19\\d{2}|20\\d{2})-(\\d{1,2})-(\\d{1,2})\\b/);\n    if (iso) {\n      const y = Number(iso[1]); const m = Number(iso[2]); const d = Number(iso[3]);\n      if (m < 1 || m > 12 || d < 1 || d > 31) return '';\n      return padDate(y, m, d);\n    }\n    const dmy = s.match(/\\b(\\d{1,2})[\\/.\\s-](\\d{1,2})[\\/.\\s-](19\\d{2}|20\\d{2})\\b/);\n    if (dmy) {\n      const y = Number(dmy[3]); const m = Number(dmy[2]); const d = Number(dmy[1]);\n      if (m < 1 || m > 12 || d < 1 || d > 31) return '';\n      return padDate(y, m, d);\n    }\n    const months = { jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12 };\n    const named = s.match(/\\b(\\d{1,2})\\s+([a-z]+)\\s+(19\\d{2}|20\\d{2})\\b/i) || s.match(/\\b([a-z]+)\\s+(\\d{1,2}),?\\s+(19\\d{2}|20\\d{2})\\b/i);\n    if (named) {\n      const day = /^\\d+$/.test(named[1]) ? Number(named[1]) : Number(named[2]);\n      const mon = /^\\d+$/.test(named[1]) ? named[2] : named[1];\n      const mo = months[String(mon).toLowerCase()];\n      if (mo) return padDate(Number(named[3]), mo, day);\n    }\n    return '';\n  }\n\n  function padDate(y, m, d) {\n    const dt = new Date(Date.UTC(y, m - 1, d));\n    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== m || dt.getUTCDate() !== d) return '';\n    return dt.toISOString().slice(0, 10);\n  }\n\n  // Names are the one field a user can mistype into a country or a greeting.\n  // Keeping one implementation here means profile storage and lead-state\n  // extraction accept exactly the same strings.\n  const NAME_COUNTRY = /^(bangladesh|bangladeshi|india|indian|nepal|nepali|nepalese|pakistan|pakistani|sri lanka|sri lankan|vietnam|vietnamese|philippines|filipino|malaysia|malaysian|china|chinese|japan|japanese|korea|korean|south korea|myanmar|thailand|indonesia)$/i;\n\n  function normalizeName(v) {\n    let s = U.str(v).replace(/[\\u0000-\\u001f]/g, '').replace(/[\\u{1F300}-\\u{1FAFF}]/gu, '').replace(/\\s+/g, ' ').trim();\n    // Dense messages glue the next fact onto the name (\"Rashid Khan. Bachelor\n    // 2024...\"). Cut at the sentence/comma boundary when a field word follows;\n    // \"Md. Rahim\" keeps its period because \"Rahim\" is not a field word.\n    const cut = /\\s*(?:[.;:।]\\s+|,\\s*)(?=(?:bachelor|bsc|b\\.?sc|hsc|ssc|master|msc|phd|diploma|cgpa|gpa|ielts|toefl|pte|duolingo|completed|passed|studied|graduated|born|intake|dob|date of birth|jonmo|জন্ম|আইইএলটিএস|এইচএসসি|এসএসসি|ব্যাচেলর|মাস্টার্স|i\\s+(?:am|have|completed|did))\\b|(?:জন্ম|আইইএলটিএস|এইচএসসি|এসএসসি))/i;\n    s = s.split(cut)[0].replace(/[.,;:!?]+$/, '').trim();\n    if (s.length < 2 || s.length > 60) return '';\n    if (/[?]/.test(s)) return '';\n    if (/\\b(what|how|why|when|where|which|who|ki|kivabe|keno|kothay)\\b/i.test(s)) return '';\n    if (/^\\d+$/.test(s)) return '';\n    if (NAME_COUNTRY.test(s)) return '';\n    if (/^(yes|no|ok|okay|hi|hello|hey|sure|thanks|thank you|assalam.*|salam.*|walaikum.*|waalaikum.*|namaste|namaskar|adab|shubho)$/i.test(s)) return '';\n    return s;\n  }\n\n  function normalizeEducation(v) {\n    const s = U.normalizeText(v);\n    if (!s) return '';\n    if (/\\b(phd|doctorate|doctoral)\\b/.test(s)) return 'PhD';\n    if (/\\b(master|masters|msc|mba|ma|postgrad|post-graduate)\\b/.test(s)) return 'Master';\n    if (/\\b(bachelor|bachelors|undergrad|ba|bsc|bba|honours|honors)\\b/.test(s)) return 'Bachelor';\n    if (/\\b(hsc|higher secondary|a[- ]?level|alevel|intermediate)\\b/.test(s)) return 'HSC';\n    if (/\\b(ssc|secondary|o[- ]?level|olevel|matric)\\b/.test(s)) return 'SSC';\n    if (/\\b(diploma|polytechnic)\\b/.test(s)) return 'Diploma';\n    return U.str(v);\n  }\n\n  function normalizeEnglishTest(v) {\n    const s = U.normalizeText(v);\n    if (!s) return '';\n    // \"ielts nai\", \"test dei nai\", \"ইংরেজি দিইনি\" — the negation wins over the\n    // test name the model echoed from the pending question.\n    if (/(ielts|toefl|pte|duolingo|english|test|আইইএলটিএস|টোফেল|ইংরেজি|টেস্ট)[\\s\\S]{0,24}?(\\bno\\b|\\bnot\\b|\\bnever\\b|\\bnone\\b|\\bnai\\b|\\bnei\\b|\\bna\\b|নাই|নেই|দিইনি|দেননি)/.test(s)\n      || /(\\bno\\b|\\bnot\\b|\\bnever\\b|\\bnone\\b|\\bnai\\b|\\bnei\\b|নাই|নেই)[\\s\\S]{0,24}?(ielts|toefl|pte|duolingo|english|test|আইইএলটিএস|টোফেল|ইংরেজি|টেস্ট)/.test(s)) return 'none';\n    if (/ielts/.test(s)) return 'IELTS';\n    if (/toefl/.test(s)) return 'TOEFL';\n    if (/\\bpte\\b/.test(s)) return 'PTE';\n    if (/duolingo|\\bdet\\b/.test(s)) return 'Duolingo';\n    if (/cambridge|fce|cae|cpe/.test(s)) return 'Cambridge';\n    if (/\\bnone\\b|not taken|no test|haven'?t/.test(s)) return 'none';\n    if (/plan|will take|prepare|prep|hobe|dibo/.test(s)) return 'plan';\n    return U.str(v);\n  }\n\n  function normalizeKoreanLevel(v) {\n    const s = U.normalizeText(v);\n    if (!s) return '';\n    const topik = s.match(/(?:topik|level|grade|lvl)?\\s*([1-6])\\s*(?:급|level|geup)?/);\n    if (/topik/.test(s) && topik) return 'TOPIK ' + topik[1];\n    if (/^\\s*[1-6]\\s*$/.test(s)) return 'TOPIK ' + s.trim();\n    if (/beginner|basic|shuru/.test(s)) return 'Beginner';\n    if (/intermediate|moderate|majhari/.test(s)) return 'Intermediate';\n    if (/advanced|expert|valo/.test(s)) return 'Advanced';\n    return U.str(v);\n  }\n\n  function topikNumber(v) {\n    const m = U.normalizeText(v).match(/([1-6])/);\n    return m ? Number(m[1]) : null;\n  }\n\n  function normalizeGpa(gpa, scale) {\n    const g = U.num(gpa, null);\n    let s = U.num(scale, null);\n    if (g === null) return { normalized: null, gpa: null, scale: s, valid: false, needsScale: false };\n    if (s === null) {\n      if (g > 4 && g <= 5) return { normalized: null, gpa: g, scale: null, valid: true, needsScale: true };\n      if (g > 5 && g <= 100) return { normalized: null, gpa: g, scale: null, valid: true, needsScale: true };\n      return { normalized: null, gpa: g, scale: null, valid: true, needsScale: true };\n    }\n    if (s <= 0) return { normalized: null, gpa: g, scale: s, valid: false, needsScale: false };\n    if (g < 0 || g > s) return { normalized: null, gpa: g, scale: s, valid: false, needsScale: false };\n    const normalized = Math.round((g / s) * 4 * 100) / 100;\n    return { normalized: U.clamp(normalized, 0, 4), gpa: g, scale: s, valid: true, needsScale: false };\n  }\n\n  // WhatsApp LID addressing hides the real number (\"212296123023556@lid\").\n  // A typed number is the only reliable phone; normalize it to E.164.\n  function normalizePhoneValue(v, defaultCountry) {\n    const cc = U.digits(defaultCountry || '880') || '880';\n    let n = U.digits(v);\n    if (!n) return '';\n    if (n.slice(0, 2) === '00') n = n.slice(2);\n    // Only the local 0-prefixed form is expanded to the default country.\n    // A bare 10-digit number beginning with 1 is treated as international\n    // (+1 …), not silently rewritten to a Bangladeshi number.\n    if (n.charAt(0) === '0' && n.length >= 9 && n.length <= 11) n = cc + n.slice(1);\n    if (n.length < 8 || n.length > 15) return '';\n    return '+' + n;\n  }\n\n  function validateField(key, value, student) {\n    const d = FIELD_DEFS[key] || {};\n    if (U.isBlank(value)) return { ok: false, reason: 'empty' };\n    switch (key) {\n      case 'full_name': {\n        const s = U.str(value).replace(/[\\u0000-\\u001f]/g, '').replace(/[\\u{1F300}-\\u{1FAFF}]/gu, '').trim();\n        if (s.length < 2 || s.length > 80) return { ok: false, reason: 'name_length' };\n        if (s.indexOf('?') > -1 || /\\b(what|how|why|when|where|ki|kivabe|keno)\\b/i.test(s)) return { ok: false, reason: 'looks_like_question' };\n        return { ok: true, value: s };\n      }\n      case 'current_country':\n        return { ok: true, value: normalizeCountry(value) };\n      case 'highest_education':\n        return { ok: true, value: normalizeEducation(value) };\n      case 'graduation_year': {\n        const n = U.int(value, null);\n        const max = new Date().getUTCFullYear() + 5;\n        if (n === null || n < 1950 || n > max) return { ok: false, reason: 'year_range' };\n        return { ok: true, value: n };\n      }\n      case 'gpa': {\n        const n = U.num(value, null);\n        if (n === null || n < 0 || n > 100) return { ok: false, reason: 'gpa_range' };\n        return { ok: true, value: n };\n      }\n      case 'gpa_scale': {\n        const n = U.num(value, null);\n        if (n === null || n < 1 || n > 100) return { ok: false, reason: 'scale_range' };\n        return { ok: true, value: n };\n      }\n      case 'english_test':\n        return { ok: true, value: normalizeEnglishTest(value) };\n      case 'phone': {\n        const v = normalizePhoneValue(value);\n        return v ? { ok: true, value: v } : { ok: false, reason: 'bad_phone' };\n      }\n      case 'english_score': {\n        const n = U.num(value, null);\n        if (n === null) return { ok: false, reason: 'not_number' };\n        const test = U.normalizeText(student && student.english_test);\n        const ranges = { ielts: [0, 9], toefl: [0, 120], pte: [0, 90], duolingo: [0, 160], cambridge: [0, 230] };\n        const r = ranges[test];\n        if (r && (n < r[0] || n > r[1])) return { ok: false, reason: 'score_out_of_range' };\n        if (!r && (n < 0 || n > 160)) return { ok: false, reason: 'score_out_of_range' };\n        return { ok: true, value: n };\n      }\n      case 'korean_level':\n        return { ok: true, value: normalizeKoreanLevel(value) };\n      case 'korean_test': {\n        const s = U.normalizeText(value);\n        if (/topik/.test(s)) return { ok: true, value: 'TOPIK' };\n        if (/none|not taken|no/.test(s)) return { ok: true, value: 'none' };\n        if (/plan|prepare/.test(s)) return { ok: true, value: 'plan' };\n        return { ok: true, value: U.str(value) };\n      }\n      case 'target_program': {\n        const p = detectProgram(value);\n        return p ? { ok: true, value: p } : { ok: false, reason: 'unknown_program' };\n      }\n      case 'target_intake': {\n        const i = detectIntake(value);\n        return i ? { ok: true, value: i } : { ok: false, reason: 'unknown_intake' };\n      }\n      case 'date_of_birth': {\n        const s = U.str(value);\n        const dt = new Date(s);\n        if (Number.isNaN(dt.getTime())) return { ok: false, reason: 'bad_date' };\n        const age = U.ageFromDob(s, Date.now());\n        if (age === null || age < 10 || age > 80) return { ok: false, reason: 'age_range' };\n        return { ok: true, value: dt.toISOString().slice(0, 10) };\n      }\n      case 'age': {\n        const n = U.int(value, null);\n        if (n === null || n < 10 || n > 80) return { ok: false, reason: 'age_range' };\n        return { ok: true, value: n };\n      }\n      case 'backlogs': {\n        const n = U.int(value, null);\n        if (n === null || n < 0 || n > 60) return { ok: false, reason: 'backlogs_range' };\n        return { ok: true, value: n };\n      }\n      case 'work_years': {\n        const n = U.num(value, null);\n        if (n === null || n < 0 || n > 50) return { ok: false, reason: 'work_range' };\n        return { ok: true, value: n };\n      }\n      case 'publications': {\n        const n = U.int(value, null);\n        if (n === null || n < 0 || n > 200) return { ok: false, reason: 'publications_range' };\n        return { ok: true, value: n };\n      }\n      case 'budget_usd': {\n        const n = U.num(value, null);\n        if (n === null || n < 0) return { ok: false, reason: 'budget_range' };\n        return { ok: true, value: n };\n      }\n      case 'email': {\n        const s = U.str(value);\n        if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(s)) return { ok: false, reason: 'email_format' };\n        return { ok: true, value: s.toLowerCase() };\n      }\n      case 'target_universities': {\n        const arr = U.asArray(value, []).map((x) => U.str(x)).filter(Boolean).slice(0, 10);\n        return { ok: arr.length > 0, value: arr };\n      }\n      case 'documents_status': {\n        const obj = typeof value === 'object' && !Array.isArray(value) ? value : U.parseJsonObject(value, {});\n        return { ok: Object.keys(obj).length > 0, value: obj };\n      }\n      case 'passport_status':\n      case 'sponsor':\n      case 'research_area':\n      case 'portfolio_url':\n      case 'korean_test':\n        return { ok: true, value: U.str(value) };\n      default: {\n        if (d.type === 'number') {\n          const n = U.num(value, null);\n          return n === null ? { ok: false, reason: 'not_number' } : { ok: true, value: n };\n        }\n        if (d.type === 'boolean') return { ok: true, value: U.bool(value, false) };\n        return { ok: true, value: U.str(value) };\n      }\n    }\n  }\n\n  function detectProgram(text) {\n    const s = U.normalizeText(text);\n    if (!s) return '';\n    if (/\\bphd\\b|doctorate|doctoral|doctor of philosophy/.test(s)) return 'PHD';\n    if (/\\bklp\\b|korean language|topik|korean course|korean study/.test(s)) return 'KLP';\n    if (/\\beap\\b|english for academic|academic english|english language program/.test(s)) return 'EAP';\n    if (/\\bmaster|masters|msc|mba|postgrad|post-graduate|\\bma\\b/.test(s)) return 'MASTER';\n    if (/\\bbachelor|bachelors|undergrad|\\bba\\b|\\bbsc\\b|\\bbba\\b|honours|honors/.test(s)) return 'BACHELOR';\n    return '';\n  }\n\n  function detectIntake(text) {\n    const s = U.normalizeText(text);\n    if (!s) return '';\n    const direct = s.match(/\\b(20\\d{2})[-/](0?[1-9]|1[0-2])\\b/);\n    if (direct) return direct[1] + '-' + String(direct[2]).padStart(2, '0');\n    const monthNames = {\n      jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,\n      may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,\n      september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12\n    };\n    const year = (s.match(/\\b(20\\d{2})\\b/) || [])[1];\n    if (year) {\n      for (const k of Object.keys(monthNames)) {\n        if (new RegExp('\\\\b' + k + '\\\\b').test(s)) return year + '-' + String(monthNames[k]).padStart(2, '0');\n      }\n      if (/\\bspring\\b/.test(s)) return year + '-03';\n      if (/\\bsummer\\b/.test(s)) return year + '-06';\n      if (/\\bfall|autumn\\b/.test(s)) return year + '-09';\n      if (/\\bwinter\\b/.test(s)) return year + '-12';\n    }\n    return '';\n  }\n\n  // Romanised Bangla (\"Banglish\") words that are unambiguous: pronouns, question\n  // words, particles and religious openings. One of these is enough to switch\n  // the whole conversation, because a Bangladeshi student writing \"amar nam\n  // Rafi\" or \"korea te porar iccha\" must not be answered in English.\n  const BANGLISH_STRONG = [\n    'ami', 'amar', 'amra', 'amader', 'apni', 'apnar', 'apnader', 'tumi', 'tomar', 'tui', 'tor',\n    'nam', 'bhai', 'vai', 'vaia', 'apa', 'apu', 'kemon', 'kemne', 'kivabe', 'kothay', 'koto', 'kobe',\n    'taka', 'bochor', 'chai', 'chaina', 'chao', 'lagbe', 'dorkar', 'hobe', 'jete', 'jabo', 'jaben',\n    'pabo', 'pawa', 'porbo', 'porte', 'porar', 'pora', 'porasona', 'iccha', 'icche', 'nai', 'nei',\n    'aschi', 'ashchi', 'bolen', 'bolbo', 'likhen', 'likhe', 'janen', 'janabo', 'valo', 'bhalo',\n    'desh', 'swagoto', 'dhonnobad', 'bujhlam', 'bujhechi', 'thik', 'achha', 'ki', 'keno',\n    'kore', 'korbo', 'korte', 'korchi', 'hoy', 'onek', 'khub',\n    // Religious openings in Latin script are a Banglish signal for this\n    // Bangladesh-focused bot; otherwise \"Assalamu alaikum\" would be read as\n    // English and the whole reply would come back in English.\n    'assalamu', 'assalamualaikum', 'assalamualikum', 'alaikum', 'salam', 'salaam', 'salamualaikum',\n    'walaikum', 'walaikumsalam', 'waalaikumsalam', 'wa', 'namaste', 'namaskar',\n    'adab', 'shalom', 'shubho', 'subho', 'inshaallah', 'mashallah', 'alhamdulillah'\n  ];\n  // Ambiguous on their own (some are English words too), so these only count\n  // towards a threshold.\n  const BANGLISH_WEAK = [\n    'te', 'na', 'ha', 'hae', 'din', 'den', 'ache', 'ase', 'pore', 'pori', 'portechi',\n    'jai', 'chan', 'chen', 'aseni', 'aschen', 'kotha', 'korta'\n  ];\n\n  function inferLanguage(text) {\n    const s = U.str(text);\n    if (/[\\u0980-\\u09FF]/.test(s)) return 'bn';\n    const words = U.normalizeKey(s).split(' ').filter(Boolean);\n    let strong = 0;\n    let weak = 0;\n    for (const w of words) {\n      if (BANGLISH_STRONG.indexOf(w) > -1) strong++;\n      else if (BANGLISH_WEAK.indexOf(w) > -1) weak++;\n    }\n    if (strong > 0) return 'banglish';\n    if (weak >= 2) return 'banglish';\n    if (weak === 1 && words.length <= 4) return 'banglish';\n    return 'en';\n  }\n\n  function fieldValue(student, key) {\n    if (!student) return null;\n    if (student[key] !== undefined && student[key] !== null && student[key] !== '') return student[key];\n    const extras = U.parseJsonObject(student.profile_json, {});\n    return extras[key];\n  }\n\n  function hasValue(student, key) {\n    if (key === 'english_score') {\n      const test = U.normalizeText(fieldValue(student, 'english_test'));\n      if (['none', 'plan'].includes(test)) return true;\n      return !U.isBlank(fieldValue(student, 'english_score'));\n    }\n    if (key === 'date_of_birth') return !U.isBlank(fieldValue(student, 'date_of_birth')) || !U.isBlank(fieldValue(student, 'age'));\n    const v = fieldValue(student, key);\n    if (Array.isArray(v)) return v.length > 0;\n    if (typeof v === 'object' && v !== null) return Object.keys(v).length > 0;\n    return !U.isBlank(v);\n  }\n\n  function programPlan(program) {\n    return PROGRAM_FIELDS[program] || PROGRAM_FIELDS.BACHELOR;\n  }\n\n  function missingFields(student, program) {\n    const plan = programPlan(program);\n    return plan.required.filter((k) => !hasValue(student, k)).sort((a, b) => (FIELD_DEFS[a] || {}).priority - (FIELD_DEFS[b] || {}).priority);\n  }\n\n  function completeness(student, program) {\n    const plan = programPlan(program);\n    let total = 0;\n    let got = 0;\n    for (const k of plan.required) {\n      total += 1;\n      if (hasValue(student, k)) got += 1;\n    }\n    for (const k of plan.optional) {\n      total += 0.5;\n      if (hasValue(student, k)) got += 0.5;\n    }\n    return total ? U.clamp(Math.round((got / total) * 100), 0, 100) : 0;\n  }\n\n  function nextQuestions(student, program, asked, max, now) {\n    const at = now === undefined ? Date.now() : now;\n    const limit = max === undefined ? 2 : max;\n    const askedMap = asked || {};\n    const missing = missingFields(student, program);\n    const questions = [];\n    for (const key of missing) {\n      const rec = askedMap[key] || {};\n      const count = U.int(rec.count, 0);\n      const last = U.num(rec.last_ms, 0);\n      const justAsked = last > at - 10 * 60 * 1000;\n      if (count >= 3 && justAsked) continue;\n      questions.push(key);\n      if (questions.length >= limit) break;\n    }\n    return { fields: questions, escalate: missing.length > 0 && questions.length === 0 };\n  }\n\n  function profileSummary(student) {\n    if (!student) return '';\n    const parts = [];\n    if (student.full_name) parts.push('name: ' + student.full_name);\n    if (student.highest_education) parts.push('education: ' + student.highest_education);\n    if (student.graduation_year) parts.push('graduation: ' + student.graduation_year);\n    if (student.gpa !== null && student.gpa !== undefined) parts.push('GPA: ' + student.gpa + (student.gpa_scale ? '/' + student.gpa_scale : ' (scale unknown)'));\n    if (student.english_test) parts.push('English: ' + student.english_test + (student.english_score ? ' ' + student.english_score : ''));\n    if (student.korean_level) parts.push('Korean: ' + student.korean_level);\n    if (student.target_program) parts.push('program: ' + student.target_program);\n    if (student.target_intake) parts.push('intake: ' + student.target_intake);\n    if (student.backlogs !== null && student.backlogs !== undefined) parts.push('backlogs: ' + student.backlogs);\n    return parts.join('; ');\n  }\n\n  function isReadyForEvaluation(student, program) {\n    return missingFields(student, program).length === 0;\n  }\n\n  function applyExtraction(student, extraction, opts) {\n    const options = opts || {};\n    const threshold = options.confidenceThreshold === undefined ? 0.6 : options.confidenceThreshold;\n    const out = Object.assign({}, student);\n    const applied = [];\n    const rejected = [];\n    const conflicts = [];\n    const pending = [];\n    const fields = (extraction && extraction.fields) || {};\n\n    for (const key of Object.keys(fields)) {\n      if (!FIELD_DEFS[key]) continue;\n      const pack = fields[key];\n      const raw = pack && typeof pack === 'object' && Object.prototype.hasOwnProperty.call(pack, 'value') ? pack.value : pack;\n      const confidence = pack && typeof pack === 'object' && pack.confidence !== undefined ? U.num(pack.confidence, 0.8) : 0.8;\n      const evidence = pack && typeof pack === 'object' ? U.str(pack.evidence) : '';\n      if (U.isBlank(raw)) continue;\n      const valid = validateField(key, raw, out);\n      if (!valid.ok) {\n        rejected.push({ field: key, reason: valid.reason, value: raw });\n        continue;\n      }\n      if (confidence < threshold) {\n        pending.push({ field: key, value: valid.value, confidence: confidence, evidence: evidence });\n        continue;\n      }\n      const current = fieldValue(out, key);\n      const currentBlank = Array.isArray(current) ? current.length === 0 : (typeof current === 'object' && current !== null ? Object.keys(current).length === 0 : U.isBlank(current));\n      const same = JSON.stringify(current) === JSON.stringify(valid.value);\n      if (same) continue;\n      if (!currentBlank) {\n        const correction = (extraction.corrections || []).some((c) => c.field === key);\n        if (correction && confidence >= 0.8) {\n          out[key] = valid.value;\n          applied.push({ field: key, value: valid.value, correction: true });\n        } else {\n          conflicts.push({ field: key, current: current, proposed: valid.value, evidence: evidence });\n        }\n        continue;\n      }\n      out[key] = valid.value;\n      applied.push({ field: key, value: valid.value });\n    }\n\n    if (out.gpa !== null && out.gpa !== undefined) {\n      const g = normalizeGpa(out.gpa, out.gpa_scale);\n      out.gpa_normalized = g.normalized;\n      if (g.needsScale) out.gpa_normalized = null;\n    }\n    if (out.date_of_birth) out.age = U.ageFromDob(out.date_of_birth, Date.now());\n    if (out.target_program) out.completeness = completeness(out, out.target_program);\n    return { student: out, applied: applied, rejected: rejected, conflicts: conflicts, pending: pending };\n  }\n\n  function deterministicExtract(text) {\n    const s = U.str(text);\n    const fields = {};\n    const add = (key, value, confidence) => {\n      if (!U.isBlank(value)) fields[key] = { value: value, confidence: confidence === undefined ? 0.7 : confidence, evidence: U.truncate(s, 160) };\n    };\n    const gpa = s.match(/(?:gpa|cgpa|grade)\\s*[:=]?\\s*([0-9]+(?:\\.[0-9]+)?)\\s*(?:\\/|out of|on)\\s*([0-9]+(?:\\.[0-9]+)?)/i);\n    if (gpa) { add('gpa', Number(gpa[1]), 0.8); add('gpa_scale', Number(gpa[2]), 0.8); }\n    const ielts = s.match(/ielts\\s*[:=]?\\s*([0-9](?:\\.[0-9])?)/i);\n    if (ielts) { add('english_test', 'IELTS', 0.85); add('english_score', Number(ielts[1]), 0.85); }\n    const toefl = s.match(/toefl\\s*[:=]?\\s*([0-9]{2,3})/i);\n    if (toefl) { add('english_test', 'TOEFL', 0.85); add('english_score', Number(toefl[1]), 0.85); }\n    const pte = s.match(/\\bpte\\b\\s*[:=]?\\s*([0-9]{1,2}(?:\\.[0-9])?)/i);\n    if (pte) { add('english_test', 'PTE', 0.85); add('english_score', Number(pte[1]), 0.85); }\n    const duo = s.match(/duolingo\\s*[:=]?\\s*([0-9]{2,3})/i);\n    if (duo) { add('english_test', 'Duolingo', 0.85); add('english_score', Number(duo[1]), 0.85); }\n    const topik = s.match(/topik\\s*(?:level)?\\s*([1-6])/i);\n    if (topik) add('korean_level', 'TOPIK ' + topik[1], 0.85);\n    const prog = detectProgram(s);\n    if (prog) add('target_program', prog, 0.8);\n    const intake = detectIntake(s);\n    if (intake) add('target_intake', intake, 0.75);\n    return { fields: fields, language: inferLanguage(s) };\n  }\n\n  EG.profile = {\n    PROGRAMS, PROGRAM_FIELDS, FIELD_DEFS, COLUMNS, PRIORITY, EDU_LEVELS,\n    defaultStudent, deserializeStudent, serializeStudent, normalizeCountry, normalizePhoneValue,\n    normalizeDob, normalizeName, normalizeEducation, normalizeEnglishTest, normalizeKoreanLevel, topikNumber,\n    normalizeGpa, validateField, detectProgram, detectIntake, inferLanguage,\n    fieldValue, hasValue, programPlan, missingFields, completeness, nextQuestions,\n    profileSummary, isReadyForEvaluation, applyExtraction, deterministicExtract\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.profile;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst c = $('Get Admin Conversation').first().json || {};\nconst s = $('Get Status Student').first().json || {};\nreturn [{ json: {\n  conversation_id: c.conversation_id || '',\n  state: c.state || '',\n  ai_paused: c.ai_paused === true,\n  pause_reason: c.pause_reason || '',\n  language: c.language || '',\n  version: Number(c.version || 0),\n  student: s.student_id ? { student_id: s.student_id, full_name: s.full_name || '', program: s.target_program || '', assignment_status: s.assignment_status || '', counselor: s.assigned_counselor_id || '' } : null\n} }];"
+      },
+      "id": "a3afb12e-fb71-5e5a-9780-ebf218b86ac0",
+      "name": "Status Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c4c214c5-96f7-5776-bf27-b252a3cc689a",
+              "leftValue": "={{ !!$json.conversation_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3ae57a6c-e4c0-5dfc-9041-7d29c7539563",
+      "name": "IF Chat Exists",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1000,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst init = $('Init').first().json;\nreturn [{ json: { ok: false, error: 'chat_not_found', command: init.command, chatId: init.chatId } }];"
+      },
+      "id": "c60cd4f5-f869-5e45-b3e0-c95fe79e2e60",
+      "name": "Chat Missing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_conversations"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "conversation_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ai_paused": true,
+            "state": "human",
+            "pause_reason": "admin",
+            "paused_until_ms": "={{ Date.now() + 86400000 }}",
+            "processing_owner": "",
+            "processing_expires_ms": 0,
+            "version": "={{ Number($('Get Admin Conversation').first().json.version || 0) + 1 }}",
+            "updated_at": "={{ new Date().toISOString() }}"
+          },
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_owner",
+              "displayName": "processing_owner",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_expires_ms",
+              "displayName": "processing_expires_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ai_paused",
+              "displayName": "ai_paused",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pause_reason",
+              "displayName": "pause_reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "paused_until_ms",
+              "displayName": "paused_until_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1cf4bf64-2dbe-5b63-9a16-781e4803f384",
+      "name": "Pause Admin",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1000,
+        600
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: true, command: 'pause' } }];"
+      },
+      "id": "a10de9b9-bc7d-590e-b489-75298e073380",
+      "name": "Pause Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst c = $('Get Admin Conversation').first().json || {};\nconst flags = EG.util.parseJsonObject(c.flags_json, {});\n// An explicit admin resume is the only way out of an opt-out.\ndelete flags.opted_out;\ndelete flags.opted_out_at_ms;\nreturn [{ json: { flags_json: JSON.stringify(flags) } }];"
+      },
+      "id": "291b68df-7cc2-5788-90c8-ee9f3014b326",
+      "name": "Resume Flags",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_conversations"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "conversation_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ai_paused": false,
+            "pause_reason": "",
+            "paused_until_ms": 0,
+            "state": "collecting",
+            "flags_json": "={{ $('Resume Flags').first().json.flags_json }}",
+            "processing_owner": "",
+            "processing_expires_ms": 0,
+            "version": "={{ Number($('Get Admin Conversation').first().json.version || 0) + 1 }}",
+            "updated_at": "={{ new Date().toISOString() }}"
+          },
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_owner",
+              "displayName": "processing_owner",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_expires_ms",
+              "displayName": "processing_expires_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "flags_json",
+              "displayName": "flags_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ai_paused",
+              "displayName": "ai_paused",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pause_reason",
+              "displayName": "pause_reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "paused_until_ms",
+              "displayName": "paused_until_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "3aa40065-17ba-5be7-88de-e4ce6bff8eb4",
+      "name": "Resume Admin",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        780
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: true, command: 'resume' } }];"
+      },
+      "id": "a226fdbc-8a99-5286-a1e2-c79b33982705",
+      "name": "Resume Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_conversations"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "conversation_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "state": "closed",
+            "ai_paused": true,
+            "pause_reason": "admin_closed",
+            "processing_owner": "",
+            "processing_expires_ms": 0,
+            "version": "={{ Number($('Get Admin Conversation').first().json.version || 0) + 1 }}",
+            "updated_at": "={{ new Date().toISOString() }}"
+          },
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_owner",
+              "displayName": "processing_owner",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_expires_ms",
+              "displayName": "processing_expires_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ai_paused",
+              "displayName": "ai_paused",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pause_reason",
+              "displayName": "pause_reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "cec88c18-3579-5746-ac0c-2849bab0200d",
+      "name": "Close Admin",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1000,
+        960
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: true, command: 'close' } }];"
+      },
+      "id": "a5083096-6df5-52bc-bc11-6ecdbae594bf",
+      "name": "Close Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_students"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "c08308e4-227c-5d47-89e8-471b2b617b3e",
+      "name": "Get Assign Student",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1000,
+        1140
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\n// ===== lib/assignment.cjs =====\n// ============================================================================\n//  Counselor assignment policy and the global assignment mutex.\n//  Data Tables have no transactions and no atomic increment, so every\n//  assignment runs inside one CAS-acquired lock row.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n  const U = EG.util;\n\n  const LOCK_ID = '__assignment_lock__';\n  const ACTIVE_STATUSES = ['assigned', 'active'];\n  const PENDING_STATUSES = ['assigned', 'active', 'queued'];\n\n  function programsOf(c) {\n    return U.asArray(c && c.programs, []).map((x) => U.str(x).toUpperCase()).filter(Boolean);\n  }\n\n  function languagesOf(c) {\n    return U.asArray(c && c.languages, []).map((x) => U.str(x).toLowerCase()).filter(Boolean);\n  }\n\n  // The complex-question counselor is excluded from automatic rotation but\n  // stays active for explicit handovers and manual/admin assignment.\n  function isExcluded(c, excludeIds, excludeEmails) {\n    const id = U.str(c && c.counselor_id).toUpperCase();\n    const email = U.str(c && c.email).toLowerCase();\n    if (id && excludeIds.indexOf(id) > -1) return true;\n    if (email && excludeEmails.indexOf(email) > -1) return true;\n    return false;\n  }\n\n  function counts(assignments) {\n    const map = {};\n    for (const a of assignments || []) {\n      if (!a || ACTIVE_STATUSES.indexOf(U.str(a.status)) < 0) continue;\n      const id = U.str(a.counselor_id);\n      if (!id) continue;\n      map[id] = (map[id] || 0) + 1;\n    }\n    return map;\n  }\n\n  function activeForStudent(assignments, studentId) {\n    return (assignments || []).filter((a) => U.str(a.student_id) === U.str(studentId) && PENDING_STATUSES.indexOf(U.str(a.status)) > -1);\n  }\n\n  function selectCounselor(input) {\n    const program = U.str(input.program).toUpperCase();\n    const load = counts(input.assignments || []);\n    const list = (input.counselors || []).filter((c) => c && c.active === true);\n    const excludeIds = U.asArray(input.excludeIds, []).map((x) => U.str(x).toUpperCase()).filter(Boolean);\n    const excludeEmails = U.asArray(input.excludeEmails, []).map((x) => U.str(x).toLowerCase()).filter(Boolean);\n    const eligible = [];\n    const noProgram = !program || program === 'UNKNOWN';\n    for (const c of list) {\n      if (isExcluded(c, excludeIds, excludeEmails)) continue;\n      const programs = programsOf(c);\n      const matches = noProgram || programs.length === 0 || programs.indexOf('*') > -1 || programs.indexOf('ALL') > -1 || programs.indexOf(program) > -1;\n      if (!matches) continue;\n      const current = load[U.str(c.counselor_id)] || 0;\n      // No capacity gate: every active counselor who handles the programme is\n      // eligible, and the workload sort below distributes one by one.\n      eligible.push({ counselor: c, load: current, capacity: U.int(c.max_capacity, 0), priority: U.int(c.priority, 0), last: U.num(c.last_assigned_ms, 0), id: U.str(c.counselor_id) });\n    }\n    eligible.sort((a, b) => {\n      if (a.load !== b.load) return a.load - b.load;\n      if (a.priority !== b.priority) return b.priority - a.priority;\n      if (a.last !== b.last) return a.last - b.last;\n      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;\n    });\n    return { counselor: eligible.length ? eligible[0].counselor : null, load: eligible.length ? eligible[0].load : null, candidates: eligible.map((x) => ({ counselor_id: x.id, load: x.load, capacity: x.capacity, priority: x.priority })), reason: eligible.length ? 'ok' : (list.length ? 'no_program_match' : 'no_active_counselors') };\n  }\n\n  function slaMs(nowMs, hours) {\n    return nowMs + U.num(hours, 4) * 60 * 60 * 1000;\n  }\n\n  function buildAssignment(input) {\n    const now = input.nowMs === undefined ? Date.now() : input.nowMs;\n    const studentId = U.str(input.student && (input.student.student_id || input.student.wa_chat_id));\n    const counselorId = U.str(input.counselor && input.counselor.counselor_id);\n    return {\n      assignment_id: 'asg_' + (studentId || 'unknown').replace(/[^a-zA-Z0-9]/g, '').slice(-24) + '_' + now.toString(36),\n      student_id: studentId,\n      conversation_id: U.str(input.conversationId || (input.student && input.student.wa_chat_id) || studentId),\n      counselor_id: counselorId,\n      program: U.str(input.program || (input.student && input.student.target_program)),\n      status: 'assigned',\n      reason: U.str(input.reason || 'auto'),\n      assigned_by: U.str(input.assignedBy || 'auto'),\n      assigned_at_ms: now,\n      sla_due_ms: slaMs(now, input.slaHours),\n      closed_at_ms: 0,\n      notes: U.str(input.notes),\n      created_at: U.iso(now),\n      version: 0\n    };\n  }\n\n  function buildQueued(input) {\n    const now = input.nowMs === undefined ? Date.now() : input.nowMs;\n    const studentId = U.str(input.student && (input.student.student_id || input.student.wa_chat_id));\n    return {\n      assignment_id: 'que_' + (studentId || 'unknown').replace(/[^a-zA-Z0-9]/g, '').slice(-24) + '_' + now.toString(36),\n      student_id: studentId,\n      conversation_id: U.str(input.conversationId || (input.student && input.student.wa_chat_id) || studentId),\n      counselor_id: '',\n      program: U.str(input.program || (input.student && input.student.target_program)),\n      status: 'queued',\n      reason: U.str(input.reason || 'waiting_for_counselor'),\n      assigned_by: U.str(input.assignedBy || 'auto'),\n      assigned_at_ms: now,\n      sla_due_ms: slaMs(now, input.slaHours),\n      closed_at_ms: 0,\n      notes: U.str(input.notes),\n      created_at: U.iso(now),\n      version: 0\n    };\n  }\n\n  function assignForStudent(input) {\n    const student = input.student || {};\n    const studentId = U.str(student.student_id || student.wa_chat_id);\n    const existing = activeForStudent(input.assignments || [], studentId);\n    // A settled assignment (assigned/active) is final: never duplicate it.\n    const settled = existing.filter((a) => ACTIVE_STATUSES.indexOf(U.str(a.status)) > -1);\n    if (settled.length) return { action: 'existing', assignment: settled[0], existing: settled };\n    // A queued row is not final. It waits for a counselor and, once one is\n    // available, is promoted in place so the sweeper cannot leave a stale twin.\n    const queued = existing.filter((a) => U.str(a.status) === 'queued');\n    const pick = selectCounselor({\n      counselors: input.counselors,\n      assignments: input.assignments,\n      program: student.target_program || input.program,\n      excludeIds: input.excludeIds,\n      excludeEmails: input.excludeEmails\n    });\n    if (!pick.counselor) {\n      if (queued.length) {\n        // Still no counselor: keep the one waiting row instead of inserting another.\n        return { action: 'existing', assignment: Object.assign({}, queued[0], { reason: pick.reason }), reason: pick.reason, candidates: pick.candidates, queued: true };\n      }\n      return { action: 'queue', assignment: buildQueued({ student: student, conversationId: input.conversationId, program: input.program, nowMs: input.nowMs, reason: pick.reason, slaHours: input.slaHours }), reason: pick.reason, candidates: pick.candidates };\n    }\n    const assignment = buildAssignment({ student: student, counselor: pick.counselor, conversationId: input.conversationId, program: input.program, nowMs: input.nowMs, assignedBy: input.assignedBy, slaHours: input.slaHours, reason: U.str(input.reason || 'auto') });\n    const base = queued[0];\n    if (base) {\n      assignment.assignment_id = U.str(base.assignment_id) || assignment.assignment_id;\n      assignment.conversation_id = U.str(base.conversation_id) || assignment.conversation_id;\n      assignment.created_at = U.str(base.created_at) || assignment.created_at;\n      assignment.version = U.int(base.version, 0);\n    }\n    return {\n      action: 'assign',\n      counselor: pick.counselor,\n      load: pick.load,\n      assignment: assignment,\n      promoted: !!base,\n      previous_assignment_id: base ? U.str(base.assignment_id) : '',\n      candidates: pick.candidates\n    };\n  }\n\n  function simulateBatch(input) {\n    const now = input.nowMs === undefined ? Date.now() : input.nowMs;\n    const counselors = (input.counselors || []).slice();\n    const virtual = (input.assignments || []).slice();\n    const assigned = [];\n    const queued = [];\n    for (const item of input.students || []) {\n      const result = assignForStudent({\n        student: item,\n        counselors: counselors,\n        assignments: virtual,\n        program: item.target_program,\n        excludeIds: input.excludeIds,\n        excludeEmails: input.excludeEmails,\n        nowMs: now,\n        slaHours: input.slaHours\n      });\n      if (result.action === 'assign') {\n        virtual.push(result.assignment);\n        assigned.push(result);\n      } else if (result.action === 'queue') {\n        queued.push(result);\n      }\n    }\n    return { assigned: assigned, queued: queued };\n  }\n\n  function lockPlan(input) {\n    const now = input.nowMs === undefined ? Date.now() : input.nowMs;\n    const ttl = U.num(input.ttlSec, 90) * 1000;\n    const row = input.lockRow || null;\n    const owner = U.str(input.owner) || 'unknown';\n    if (!row || !U.str(row.conversation_id)) {\n      // No lock row yet: claim it by inserting a row that already holds the\n      // lease, at version 1. EG · 05 inserts it and then verifies ownership;\n      // it must never fall through to the contention queue.\n      const version = 1;\n      return {\n        acquired: true,\n        needsInsert: true,\n        lock_id: LOCK_ID,\n        owner: owner,\n        version: version,\n        lease_expires_ms: now + ttl,\n        filters: [\n          { keyName: 'conversation_id', condition: 'eq', keyValue: LOCK_ID },\n          { keyName: 'version', condition: 'eq', keyValue: version }\n        ],\n        columns: {\n          assignment_lease_owner: owner,\n          assignment_lease_expires_ms: now + ttl,\n          version: version\n        }\n      };\n    }\n    const currentVersion = U.int(row.version, 0);\n    const expires = U.num(row.assignment_lease_expires_ms, 0);\n    const currentOwner = U.str(row.assignment_lease_owner);\n    if (expires > now && currentOwner && currentOwner !== owner) {\n      return { acquired: false, needsInsert: false, lock_id: LOCK_ID, owner: currentOwner, version: currentVersion, lease_expires_ms: expires, reason: 'busy' };\n    }\n    return {\n      acquired: true,\n      needsInsert: false,\n      lock_id: LOCK_ID,\n      owner: owner,\n      version: currentVersion + 1,\n      lease_expires_ms: now + ttl,\n      filters: [\n        { keyName: 'conversation_id', condition: 'eq', keyValue: LOCK_ID },\n        { keyName: 'version', condition: 'eq', keyValue: currentVersion }\n      ],\n      columns: {\n        assignment_lease_owner: owner,\n        assignment_lease_expires_ms: now + ttl,\n        version: currentVersion + 1\n      }\n    };\n  }\n\n  function releasePlan(input) {\n    const owner = U.str(input.owner);\n    const version = U.int(input.version, 0);\n    return {\n      filters: [\n        { keyName: 'conversation_id', condition: 'eq', keyValue: LOCK_ID },\n        { keyName: 'version', condition: 'eq', keyValue: version },\n        { keyName: 'assignment_lease_owner', condition: 'eq', keyValue: owner }\n      ],\n      columns: {\n        assignment_lease_owner: '',\n        assignment_lease_expires_ms: 0,\n        version: version + 1\n      }\n    };\n  }\n\n  function lockReleaseFilters(nowMs) {\n    return [\n      { keyName: 'conversation_id', condition: 'eq', keyValue: LOCK_ID },\n      { keyName: 'assignment_lease_expires_ms', condition: 'lt', keyValue: nowMs }\n    ];\n  }\n\n  EG.assignment = {\n    LOCK_ID, ACTIVE_STATUSES, PENDING_STATUSES, programsOf, languagesOf, counts,\n    activeForStudent, selectCounselor, buildAssignment, buildQueued,\n    assignForStudent, simulateBatch, lockPlan, releasePlan, lockReleaseFilters\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.assignment;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst init = $('Init').first().json;\nconst s = $('Get Assign Student').first().json || {};\nif (!s.student_id || !init.counselorId) return [{ json: { error: 'student_or_counselor_missing' } }];\nconst assignment = EG.assignment.buildAssignment({\n  student: s,\n  counselor: { counselor_id: init.counselorId, name: init.counselorId },\n  conversationId: init.chatId,\n  program: s.target_program,\n  nowMs: Date.now(),\n  assignedBy: 'admin',\n  reason: init.note || 'admin_override',\n  slaHours: Number($env.EG_ASSIGN_SLA_HOURS || 4)\n});\nreturn [{ json: { assignment, counselor_id: init.counselorId } }];"
+      },
+      "id": "c7facafa-5296-536c-b9bd-c04c30b38dc6",
+      "name": "Build Admin Assignment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        1140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c29d45f2-b3cd-503d-af87-e85844ba330c",
+              "leftValue": "={{ !!$json.assignment }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "e35ba284-feb0-5768-9a51-cb5783608b49",
+      "name": "IF Admin Assignment",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1480,
+        1140
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_assignments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            },
+            {
+              "keyName": "status",
+              "condition": "eq",
+              "keyValue": "queued"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "superseded",
+            "closed_at_ms": "={{ Date.now() }}",
+            "version": "={{ Number($json.version || 0) + 1 }}"
+          },
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "closed_at_ms",
+              "displayName": "closed_at_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ede1ee32-8000-5ce5-8bc9-ff5e4d123146",
+      "name": "Supersede Queued",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1480,
+        1320
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_assignments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            },
+            {
+              "keyName": "status",
+              "condition": "eq",
+              "keyValue": "assigned"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "superseded",
+            "closed_at_ms": "={{ Date.now() }}",
+            "version": "={{ Number($json.version || 0) + 1 }}"
+          },
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "closed_at_ms",
+              "displayName": "closed_at_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "50000338-9a02-5655-8032-1b3d1c5a9099",
+      "name": "Supersede Assigned",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1720,
+        1320
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_assignments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.chatId }}"
+            },
+            {
+              "keyName": "status",
+              "condition": "eq",
+              "keyValue": "active"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "superseded",
+            "closed_at_ms": "={{ Date.now() }}",
+            "version": "={{ Number($json.version || 0) + 1 }}"
+          },
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "closed_at_ms",
+              "displayName": "closed_at_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a912582e-6031-5213-bc30-7b2b00b7786f",
+      "name": "Supersede Active",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1960,
+        1320
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_assignments"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "assignment_id": "={{ $json.assignment.assignment_id }}",
+            "student_id": "={{ $json.assignment.student_id }}",
+            "conversation_id": "={{ $json.assignment.conversation_id }}",
+            "counselor_id": "={{ $json.assignment.counselor_id }}",
+            "program": "={{ $json.assignment.program }}",
+            "status": "={{ $json.assignment.status }}",
+            "reason": "={{ $json.assignment.reason }}",
+            "assigned_by": "={{ $json.assignment.assigned_by }}",
+            "assigned_at_ms": "={{ $json.assignment.assigned_at_ms }}",
+            "sla_due_ms": "={{ $json.assignment.sla_due_ms }}",
+            "closed_at_ms": "={{ $json.assignment.closed_at_ms }}",
+            "notes": "={{ $json.assignment.notes }}",
+            "created_at": "={{ $json.assignment.created_at }}",
+            "version": "={{ $json.assignment.version }}"
+          },
+          "schema": [
+            {
+              "id": "assignment_id",
+              "displayName": "assignment_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "student_id",
+              "displayName": "student_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "conversation_id",
+              "displayName": "conversation_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "counselor_id",
+              "displayName": "counselor_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "program",
+              "displayName": "program",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "assigned_by",
+              "displayName": "assigned_by",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "assigned_at_ms",
+              "displayName": "assigned_at_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sla_due_ms",
+              "displayName": "sla_due_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "closed_at_ms",
+              "displayName": "closed_at_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {
+          "optimizeBulk": false
+        }
+      },
+      "id": "0364083b-b384-5e06-adbc-69e7493d60f7",
+      "name": "Insert Admin Assignment",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2200,
+        1060
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_students"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Init').first().json.chatId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "assigned_counselor_id": "={{ $('Build Admin Assignment').first().json.counselor_id }}",
+            "assignment_status": "={{ \"assigned\" }}",
+            "updated_at": "={{ new Date().toISOString() }}"
+          },
+          "schema": [
+            {
+              "id": "assigned_counselor_id",
+              "displayName": "assigned_counselor_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "assignment_status",
+              "displayName": "assignment_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "9173b7cb-e1db-5f3b-af82-11050918f7e0",
+      "name": "Update Student Admin",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2440,
+        1060
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_conversations"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "conversation_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Init').first().json.chatId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "state": "assigned",
+            "current_step": "assigned",
+            "ai_paused": false,
+            "pause_reason": "",
+            "processing_owner": "",
+            "processing_expires_ms": 0,
+            "version": "={{ Number($('Get Admin Conversation').first().json.version || 0) + 1 }}",
+            "updated_at": "={{ new Date().toISOString() }}"
+          },
+          "schema": [
+            {
+              "id": "state",
+              "displayName": "state",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "current_step",
+              "displayName": "current_step",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_owner",
+              "displayName": "processing_owner",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "processing_expires_ms",
+              "displayName": "processing_expires_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ai_paused",
+              "displayName": "ai_paused",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pause_reason",
+              "displayName": "pause_reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "9fb58fd9-2ac4-50a9-9bbe-91dd89615d67",
+      "name": "Update Conversation Admin",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2680,
+        1060
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst a = $('Build Admin Assignment').first().json.assignment;\nreturn [{ json: { ok: true, command: 'assign', assignment: a } }];"
+      },
+      "id": "748151d1-e085-55d4-8517-13b618638c83",
+      "name": "Assign Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2920,
+        1060
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.EG_INTERNAL_BASE_URL + '/webhook/eg-counselor-notify' }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 10000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-EG-Token",
+              "value": "={{ $env.EG_INTERNAL_TOKEN || $env.WEBHOOK_SHARED_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ assignment_id: $('Build Admin Assignment').first().json.assignment.assignment_id, student_id: $('Build Admin Assignment').first().json.assignment.student_id, counselor_id: $('Build Admin Assignment').first().json.assignment.counselor_id, conversation_id: $('Build Admin Assignment').first().json.assignment.conversation_id }) }}"
+      },
+      "id": "a7e88bd1-fa85-536a-a8d5-9c9bfb7e9bd3",
+      "name": "Notify Admin Counselor",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3160,
+        1060
+      ],
+      "continueOnFail": true
+    }
+  ],
+  "connections": {
+    "Admin Webhook": {
+      "main": [
+        [
+          {
+            "node": "Init",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Init": {
+      "main": [
+        [
+          {
+            "node": "IF Authorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Authorized": {
+      "main": [
+        [
+          {
+            "node": "Get Admin Conversation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Admin Conversation": {
+      "main": [
+        [
+          {
+            "node": "IF Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Status": {
+      "main": [
+        [
+          {
+            "node": "Get Status Student",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Chat Exists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Status Student": {
+      "main": [
+        [
+          {
+            "node": "Status Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Chat Exists": {
+      "main": [
+        [
+          {
+            "node": "IF Pause",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Chat Missing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Pause": {
+      "main": [
+        [
+          {
+            "node": "Pause Admin",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Resume",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pause Admin": {
+      "main": [
+        [
+          {
+            "node": "Pause Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Resume": {
+      "main": [
+        [
+          {
+            "node": "Resume Flags",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Close",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resume Flags": {
+      "main": [
+        [
+          {
+            "node": "Resume Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resume Admin": {
+      "main": [
+        [
+          {
+            "node": "Resume Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Close": {
+      "main": [
+        [
+          {
+            "node": "Close Admin",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Assign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Close Admin": {
+      "main": [
+        [
+          {
+            "node": "Close Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Assign": {
+      "main": [
+        [
+          {
+            "node": "Get Assign Student",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Portal Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Assign Student": {
+      "main": [
+        [
+          {
+            "node": "Build Admin Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Admin Assignment": {
+      "main": [
+        [
+          {
+            "node": "IF Admin Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Admin Assignment": {
+      "main": [
+        [
+          {
+            "node": "Supersede Queued",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unknown Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supersede Queued": {
+      "main": [
+        [
+          {
+            "node": "Supersede Assigned",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supersede Assigned": {
+      "main": [
+        [
+          {
+            "node": "Supersede Active",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Supersede Active": {
+      "main": [
+        [
+          {
+            "node": "Insert Admin Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Admin Assignment": {
+      "main": [
+        [
+          {
+            "node": "Update Student Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Student Admin": {
+      "main": [
+        [
+          {
+            "node": "Update Conversation Admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Conversation Admin": {
+      "main": [
+        [
+          {
+            "node": "Notify Admin Counselor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Admin Counselor": {
+      "main": [
+        [
+          {
+            "node": "Assign Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Portal Sync": {
+      "main": [
+        [
+          {
+            "node": "Get Portal Student",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unknown Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Portal Student": {
+      "main": [
+        [
+          {
+            "node": "Get Portal Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Portal Assignment": {
+      "main": [
+        [
+          {
+            "node": "Build Portal Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Portal Payload": {
+      "main": [
+        [
+          {
+            "node": "Post Portal Sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Portal Sync": {
+      "main": [
+        [
+          {
+            "node": "Portal Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Dhaka",
+    "saveDataSuccessExecution": "none",
+    "saveExecutionProgress": false,
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "endow-kr"
+  },
+  "tags": []
+}

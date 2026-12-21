@@ -1,0 +1,1449 @@
+{
+  "name": "EG · 11 Sheet Sync",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EG · 11 Sheet Sync — daily knowledge refresh\n\nFetches the **South Korea University Information List by Endow** sheet once a\nday at **11:59 AM (Asia/Dhaka)** and refreshes the bot's knowledge:\n\n1. Downloads the three tab CSV exports (public link, no Google credential).\n2. `lib/sheetsync.cjs` parses and formats every row: dual-scale GPA, IELTS /\n   TOEFL / TOPIK / MOI, birth-year limits, deadlines, majors + tuition\n   (lakh-formatted KRW → numbers), fees, scholarships. Raw text is always kept\n   beside the parsed fields.\n3. Upserts `eg_universities` (one row per university per tab).\n4. Derives `eg_requirements` rows (`requirement_id = SHEET-<key>-<program>`)\n   so **EG · 04 Eligibility reads sheet data with zero changes**. Rows with no\n   parsable criterion are inserted inactive for counselor review.\n5. Rows that disappeared from the sheet are deactivated, never deleted.\n\nA failed/empty tab **throws** so EG · 08 Ops alerts — a silent partial sync\nwould quietly empty the eligibility engine. `EG_SHEET_ID` can repoint the\nsync at another copy of the sheet.",
+        "width": 700,
+        "height": 560,
+        "color": 4
+      },
+      "id": "e99285b7-eb0b-568b-bb87-50f8576ca122",
+      "name": "Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        40,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cron",
+              "expression": "59 11 * * *"
+            }
+          ]
+        }
+      },
+      "id": "6b553891-b466-5348-a9bf-edfce0ce85f4",
+      "name": "Daily 11:59 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        40,
+        640
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "4817a0b7-c422-5a82-b9ea-13de276aac25",
+      "name": "Manual Run",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        40,
+        840
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "eg-sheet-sync",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "9f00017e-ddb3-57a1-b2fb-a2c0172a6a1d",
+      "name": "Sync Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        40,
+        1040
+      ],
+      "webhookId": "eg-sheet-sync"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\n// Secret-protected manual trigger (same X-EG-Token as the other internal hooks).\nconst expected = String($env.WEBHOOK_SHARED_SECRET || '');\nconst internal = String($env.EG_INTERNAL_TOKEN || '');\nconst h = $json.headers || {};\nconst got = String(h['x-eg-token'] || h['X-EG-Token'] || '');\nconst authorized = (expected.length > 0 && EG.util.safeEqual(got, expected))\n  || (internal.length > 0 && EG.util.safeEqual(got, internal));\nreturn [{ json: { authorized } }];"
+      },
+      "id": "0f20350f-a0cb-5381-9f57-d3f7a0a2dc2d",
+      "name": "Sync Auth",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        1040
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a0b110e7-a377-5aeb-9e32-3cf7e0f842ac",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f79843e0-5e18-5e5b-8d64-9664826f5d48",
+      "name": "IF Sync Authorized",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        280,
+        1240
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: false, error: 'unauthorized' } }];"
+      },
+      "id": "eda3e612-2543-5b35-8c4e-42aaed83843c",
+      "name": "Unauthorized",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ \"https://docs.google.com/spreadsheets/d/\" + (String($env.EG_SHEET_ID || \"1c5ztMTalK5YlvQE8oOvwxn5WkI-VgpmGRjYvZX8RccM\")) + \"/export?format=csv&gid=1132479996\" }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "9c2fabd6-3552-59c5-8688-69355c10fa18",
+      "name": "Fetch KLP EAP",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        640
+      ],
+      "continueOnFail": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ \"https://docs.google.com/spreadsheets/d/\" + (String($env.EG_SHEET_ID || \"1c5ztMTalK5YlvQE8oOvwxn5WkI-VgpmGRjYvZX8RccM\")) + \"/export?format=csv&gid=988798989\" }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "8eb807e6-26a0-5687-a223-26227ef454f9",
+      "name": "Fetch Bachelors",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        820
+      ],
+      "continueOnFail": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ \"https://docs.google.com/spreadsheets/d/\" + (String($env.EG_SHEET_ID || \"1c5ztMTalK5YlvQE8oOvwxn5WkI-VgpmGRjYvZX8RccM\")) + \"/export?format=csv&gid=809210622\" }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "4722af98-ed40-588a-9aa2-4f273b2e87f5",
+      "name": "Fetch Masters",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        1000
+      ],
+      "continueOnFail": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "edd4f1e9-a02b-5d99-87d6-a90fc7797081",
+              "leftValue": "={{ !!$env.EG_SHEET_ID }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9675a6e5-1508-5dea-9df4-4b81e9620c64",
+      "name": "IF Sheet Configured",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        540,
+        840
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nthrow new Error('EG_SHEET_ID is not set: refusing to sync the default public sheet');\nreturn [];"
+      },
+      "id": "cbb4b4b7-24fa-54fd-88d1-094bc98d5446",
+      "name": "Missing Sheet Id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        900
+      ]
+    },
+    {
+      "parameters": {
+        "numberInputs": 3,
+        "mode": "append"
+      },
+      "id": "fe0028b8-4ccf-5143-9cdf-ce3858a8aa85",
+      "name": "Merge Sheets",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        780,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/sheetsync.cjs =====\n// ============================================================================\n//  Endow Global Education — Google Sheet sync parsing (lib/sheetsync.cjs)\n//\n//  Pure functions. No Node APIs; safe inside an n8n Code node.\n//\n//  Converts the raw CSV exports of the \"South Korea University Information\n//  List by Endow\" spreadsheet (3 tabs: D-4 KLP & EAP, D-2-2 Bachelors,\n//  D-2-3 Masters) into:\n//    · `eg_universities` rows — a structured daily mirror of every sheet row\n//    · derived `eg_requirements` rows — so EG · 04 Eligibility keeps working\n//      unchanged against the sheet as the source of truth\n//\n//  Parsing rules are documented in docs/sheet-sync.md. Raw cell text is always\n//  preserved in a *_raw column; parsed values never overwrite the raw evidence.\n//  A value is never invented: unparsable fields stay blank and the derived\n//  requirement row is deactivated for counselor review.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // ---------------------------------------------------------------------------\n  // small local helpers (self-contained; no dependency on EG.util)\n  // ---------------------------------------------------------------------------\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function clean(v) {\n    // trim + collapse whitespace; '—', '--', '-' are sheet blanks\n    const s = String(v === null || v === undefined ? '' : v).replace(/\\u00a0/g, ' ').trim();\n    if (!s || /^[—–-]+$/.test(s)) return '';\n    return s;\n  }\n\n  function toNumber(v) {\n    const s = clean(v);\n    if (!s) return null;\n    const n = Number(String(s).replace(/[^0-9.+-]/g, ''));\n    return Number.isFinite(n) ? n : null;\n  }\n\n  // FNV-1a 32-bit hex — same algorithm as EG.util.hash\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  // ---------------------------------------------------------------------------\n  // CSV — RFC-4180 style: quoted fields, embedded commas/newlines/quotes\n  // ---------------------------------------------------------------------------\n  function parseCsv(text) {\n    const rows = [];\n    let row = [];\n    let field = '';\n    let inQuotes = false;\n    const s = String(text || '');\n    for (let i = 0; i < s.length; i++) {\n      const c = s[i];\n      if (inQuotes) {\n        if (c === '\"') {\n          if (s[i + 1] === '\"') { field += '\"'; i++; }\n          else inQuotes = false;\n        } else field += c;\n      } else if (c === '\"') inQuotes = true;\n      else if (c === ',') { row.push(field); field = ''; }\n      else if (c === '\\r') { if (s[i + 1] === '\\n') i++; row.push(field); field = ''; if (row.length > 1 || (row[0] || '').trim() !== '') rows.push(row); row = []; }\n      else if (c === '\\n') { row.push(field); field = ''; if (row.length > 1 || (row[0] || '').trim() !== '') rows.push(row); row = []; }\n      else field += c;\n    }\n    row.push(field);\n    if (row.length > 1 || (row[0] || '').trim() !== '') rows.push(row);\n    return rows;\n  }\n\n  function normalizeHeader(h) {\n    return String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');\n  }\n\n  // Resolve tab columns. Candidates are tried in order: exact → startsWith →\n  // includes, so 'gpa' can match both 'gpareq' and 'cgpareq'.\n  function pickColumn(norms, candidates) {\n    for (const cand of candidates) {\n      const hit = norms.find((n) => n.norm === cand);\n      if (hit) return hit.idx;\n    }\n    for (const cand of candidates) {\n      const hit = norms.find((n) => n.norm.indexOf(cand) === 0);\n      if (hit) return hit.idx;\n    }\n    for (const cand of candidates) {\n      const hit = norms.find((n) => n.norm.indexOf(cand) > -1);\n      if (hit) return hit.idx;\n    }\n    return -1;\n  }\n\n  // ---------------------------------------------------------------------------\n  // field parsers\n  // ---------------------------------------------------------------------------\n  const MONTHS = {\n    jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8,\n    sep: 9, sept: 9, oct: 10, nov: 11, dec: 12\n  };\n\n  function resolveMonth(word) {\n    const w = String(word || '').toLowerCase().replace(/\\./g, '');\n    if (!w) return null;\n    if (MONTHS[w]) return MONTHS[w];\n    for (const k of Object.keys(MONTHS)) {\n      if (w.indexOf(k) === 0) return MONTHS[k];\n    }\n    return null;\n  }\n\n  const MONTH_RE = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t)?(?:ember)?|sept|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';\n\n  // 'YYYY-MM-DD' strings for every dated range found that carries an explicit\n  // year. Yearless ranges ('19 October - 30 October') are deliberately ignored:\n  // guessing a year would fabricate a deadline.\n  function parseDeadlineDates(raw) {\n    const s = String(raw || '');\n    if (!s) return [];\n    const out = [];\n    const pad = (n) => (n < 10 ? '0' + n : String(n));\n    const push = (y, m, d) => {\n      if (!y || !m || !Number.isFinite(d) || d < 1 || d > 31) return;\n      const iso = y + '-' + pad(m) + '-' + pad(d);\n      if (out.indexOf(iso) < 0) out.push(iso);\n    };\n    // '12 October 2026' and '07–14 October 2026' (day(s) first)\n    const dayFirst = new RegExp('(\\\\d{1,2})(?:\\\\s*[–—-]\\\\s*(\\\\d{1,2}))?\\\\s*' + MONTH_RE + '\\\\.?,?\\\\s*((?:19|20)\\\\d{2})', 'gi');\n    let m;\n    while ((m = dayFirst.exec(s)) !== null) {\n      const y = Number(m[4]);\n      const mo = resolveMonth(m[3]);\n      push(y, mo, Number(m[1]));\n      push(y, mo, Number(m[2]));\n    }\n    // 'Oct 22 - Nov 13, 2026' and 'Nov 16, 2026' (month first)\n    const monthFirst = new RegExp(MONTH_RE + '\\\\.?\\\\s*(\\\\d{1,2})(?:\\\\s*[–—-]\\\\s*(?:' + MONTH_RE + '\\\\.?\\\\s*)?(\\\\d{1,2}))?\\\\s*,?\\\\s*((?:19|20)\\\\d{2})', 'gi');\n    while ((m = monthFirst.exec(s)) !== null) {\n      const y = Number(m[5]);\n      const mo1 = resolveMonth(m[1]);\n      push(y, mo1, Number(m[2]));\n      push(y, m[3] ? resolveMonth(m[3]) : mo1, Number(m[4]));\n    }\n    out.sort();\n    return out;\n  }\n\n  // \"1996 / 32 years old limit\" → earliest birth year mentioned (born in/after)\n  function parseBirthYear(raw) {\n    const years = String(raw || '').match(/\\b(?:19|20)\\d{2}\\b/g);\n    if (!years || !years.length) return null;\n    return Math.min.apply(null, years.map(Number));\n  }\n\n  // GPA text → { min5, min4 }. Handles the dual-scale convention\n  // \"4 or Above out of 5 | 3 or above out of 4\". A single bare number uses the\n  // tab's default scale (Masters CGPA → 4.0; other tabs → 5.0). \"No minimum\"\n  // means no criterion.\n  function parseGpa(raw, defaultScale) {\n    const s = String(raw || '');\n    if (!s || /no\\s*minimum/i.test(s)) return { min5: null, min4: null };\n    let min5 = null;\n    let min4 = null;\n    const pair = /([\\d.]+)\\s*(?:or\\s*above|and\\s*above)?\\s*out of\\s*([45])/gi;\n    let m;\n    while ((m = pair.exec(s)) !== null) {\n      const v = Number(m[1]);\n      if (!Number.isFinite(v)) continue;\n      if (m[2] === '5') min5 = v; else min4 = v;\n    }\n    if (min5 === null && min4 === null) {\n      const bare = s.match(/\\b\\d+(?:\\.\\d+)?\\b/g);\n      const vals = (bare || []).map(Number).filter((v) => v > 0 && v <= 5);\n      if (vals.length) {\n        if (defaultScale === 4) min4 = vals[0]; else min5 = vals[0];\n      }\n    }\n    return { min5, min4 };\n  }\n\n  function parseToeflMin(raw) {\n    const m = String(raw || '').match(/toefl\\D{0,15}(\\d{2,3})/i);\n    if (!m) return null;\n    const n = Number(m[1]);\n    return n >= 30 && n <= 120 ? n : null;\n  }\n\n  function parseTopikMin(raw) {\n    const m = String(raw || '').match(/topik\\D{0,12}(\\d)/i);\n    return m ? Number(m[1]) : null;\n  }\n\n  // English requirement text → { test, min, toefl, topik, moi }\n  function parseLanguage(raw) {\n    const s = String(raw || '');\n    const lower = s.toLowerCase();\n    const moi = lower.indexOf('without ielts') > -1 || /\\bmoi\\b/.test(lower);\n    const topik = parseTopikMin(s);\n    const toefl = parseToeflMin(s);\n    let test = '';\n    let min = null;\n    const mIelts = s.match(/ielts\\D{0,20}?([4-8](?:\\.\\d{1,2})?)/i);\n    if (mIelts) {\n      test = 'IELTS';\n      min = Number(mIelts[1]);\n    } else {\n      const mBare = s.match(/\\b([4-8](?:\\.\\d)?)\\b/);\n      if (mBare) {\n        test = 'IELTS';\n        min = Number(mBare[1]);\n      }\n    }\n    if (!test && topik !== null) test = 'TOPIK';\n    if (!test && /cefr/i.test(s)) test = 'CEFR';\n    return { test, min, toefl, topik, moi };\n  }\n\n  // '38,00,000' → 3800000 (Indian/lakh grouping), '₩1.8M' → 1800000\n  function parseKrw(text) {\n    const s = String(text || '');\n    if (!s) return null;\n    const mM = s.match(/([\\d.]+)\\s*[Mm]\\b/);\n    if (mM) return Math.round(Number(mM[1]) * 1000000);\n    const digits = s.replace(/[^0-9]/g, '');\n    if (!digits) return null;\n    const n = Number(digits);\n    return Number.isFinite(n) && n > 0 ? n : null;\n  }\n\n  // Bullet/major list cell → [{ major, krw, bdt }]\n  // Handles every convention the sheet uses:\n  //   '• Public Administration — 38,00,000 ( 316716.78 BDT )'   (dash, same line)\n  //   '• Global Education — 34,26,000 ( 285545.18 BDT )'        (BDT on a\n  //   continuation line starting with '(')\n  //   '• International Business (AI & IT) 3.5 lakh BDT'         (no dash, BDT only)\n  //   '🌎 Global MBA'                                           (emoji bullets)\n  function parseMajorsTuition(cell) {\n    const s = String(cell || '');\n    if (!s) return [];\n    const entries = [];\n    for (const rawLine of s.split(/\\r?\\n/)) {\n      const line = clean(rawLine);\n      if (!line) continue;\n      // continuation: a parenthesised BDT/fee tail belongs to the previous entry\n      if (/^\\(/.test(line) && entries.length) {\n        entries[entries.length - 1] += ' ' + line;\n        continue;\n      }\n      for (const piece of line.split(/\\u2022|•/)) {\n        const cleaned = clean(piece.replace(/^[^A-Za-z0-9(]+/, ''));\n        if (cleaned && !/^[—–-]+$/.test(cleaned)) entries.push(cleaned);\n      }\n    }\n    const out = [];\n    for (const entry of entries) {\n      const parts = entry.split(/\\s[—–]\\s|\\s+-\\s+|\\s+—\\s+/);\n      let major = '';\n      let rest = '';\n      if (parts.length > 1) {\n        major = clean(parts[0]).replace(/\\s*\\(.*?BDT\\s*\\)\\s*$/i, '').trim();\n        rest = parts.slice(1).join(' — ');\n      } else {\n        // no dash: a digit starts the tuition tail\n        const cut = entry.search(/\\d/);\n        if (cut > -1) {\n          major = clean(entry.slice(0, cut));\n          rest = entry.slice(cut);\n        } else {\n          major = clean(entry);\n        }\n      }\n      if (!major) continue;\n      const krwSource = (rest.split(/\\(+/)[0] || '');\n      const krw = /bdt|lakh/i.test(krwSource) ? null : parseKrw(krwSource);\n      const mBdt = rest.match(/([\\d.,]+)\\s*(?:lakh\\s*)?bdt/i);\n      let bdt = null;\n      if (mBdt) {\n        bdt = Number(mBdt[1].replace(/,/g, ''));\n        if (/lakh/i.test(mBdt[0])) bdt = bdt * 100000;\n      }\n      out.push({ major, krw: krw || null, bdt: bdt || null });\n    }\n    return out;\n  }\n\n  // ---------------------------------------------------------------------------\n  // tabs\n  // ---------------------------------------------------------------------------\n  const TAB_DEFS = {\n    KLP_EAP: {\n      cols: {\n        row_no: ['no'],\n        university: ['university'],\n        location: ['location'],\n        language: ['languagetrack', 'language'],\n        dob: ['dob'],\n        gpa: ['gpa'],\n        visa: ['visa'],\n        majors: ['pathwaymajors', 'majors'],\n        language_tuition: ['d4languagetuition', 'languagetuition'],\n        scholarship: [],\n        deadline: [],\n        housing: ['housing'],\n        insurance: ['insurance'],\n        fee_application: ['applicationfee'],\n        fee_admission: ['admissionfee'],\n        remarks: ['remarks']\n      },\n      gpaScale: 5\n    },\n    BACHELORS: {\n      cols: {\n        row_no: ['no'],\n        university: ['university'],\n        location: ['location'],\n        language: ['ielts', 'language'],\n        dob: ['dob'],\n        gpa: ['gpa'],\n        visa: [],\n        majors: ['majors'],\n        language_tuition: [],\n        scholarship: ['scholarship'],\n        deadline: ['applicationdeadline', 'deadline'],\n        housing: ['housing'],\n        insurance: ['insurance'],\n        fee_application: ['applicationfee'],\n        fee_admission: ['admissionfee'],\n        remarks: ['remarks']\n      },\n      gpaScale: 5\n    },\n    MASTERS: {\n      cols: {\n        row_no: ['no'],\n        university: ['university'],\n        location: ['location'],\n        language: ['ielts', 'englishtrack', 'language'],\n        dob: ['dob'],\n        gpa: ['cgpa', 'gpa'],\n        visa: [],\n        degree: ['degree'],\n        majors: ['majors'],\n        language_tuition: [],\n        scholarship: ['scholarship'],\n        deadline: ['applicationdeadline', 'deadline'],\n        housing: ['housing'],\n        insurance: ['insurance'],\n        fee_application: ['applicationfee'],\n        fee_admission: ['admissionfee'],\n        remarks: ['remarks']\n      },\n      gpaScale: 4\n    }\n  };\n\n  function universityKey(name) {\n    let n = String(name || '').toUpperCase();\n    n = n.replace(/\\([^)]*\\)/g, ' ');\n    n = n.replace(/\\bEAP\\s*\\+?\\s*BACHELORS?\\b|\\bEAP\\b|\\bKLP\\b|\\bE-?VISA\\b|\\bREGIONAL\\b|\\b2\\s*YEARS?\\b/g, ' ');\n    n = n.replace(/[^A-Z0-9]/g, '');\n    return n || 'UNKNOWN';\n  }\n\n  function normalizeDegree(value, tab) {\n    const v = clean(value);\n    if (tab === 'MASTERS') {\n      if (/phd/i.test(v)) return 'MASTER+PHD';\n      if (/master/i.test(v)) return 'MASTER';\n      return v ? 'MASTER' : '';\n    }\n    if (tab === 'BACHELORS') return 'BACHELOR';\n    return v; // KLP_EAP: degree lives in the Language/Track text\n  }\n\n  function parseTab(tab, csv, opts) {\n    const def = TAB_DEFS[tab];\n    if (!def || isBlank(csv)) return [];\n    const grid = parseCsv(csv);\n    // header row = first row containing a 'university' cell\n    let headerIdx = -1;\n    for (let i = 0; i < Math.min(grid.length, 6); i++) {\n      if (grid[i].some((c) => normalizeHeader(c).indexOf('university') > -1)) { headerIdx = i; break; }\n    }\n    if (headerIdx < 0) return [];\n    const norms = grid[headerIdx]\n      .map((c, idx) => ({ idx, norm: normalizeHeader(c) }))\n      .filter((n) => n.norm !== '');\n    const col = {};\n    for (const key of Object.keys(def.cols)) col[key] = pickColumn(norms, def.cols[key]);\n\n    const rows = [];\n    // Stable ids: a row keeps its identity when a new row is inserted above it\n    // in the sheet. Positional ids (`MASTERS-03`) shifted on every insert and\n    // orphaned the derived requirement rows. Collisions (the same university\n    // and degree track twice) get a short hash of the distinguishing cells.\n    const usedIds = new Set();\n    const stableId = (base, seed) => {\n      let id = base;\n      if (usedIds.has(id)) id = base + '-' + hash(base + '|' + seed).slice(0, 4);\n      let n = 2;\n      while (usedIds.has(id)) id = base + '-' + n++;\n      usedIds.add(id);\n      return id;\n    };\n    for (let i = headerIdx + 1; i < grid.length; i++) {\n      const cells = grid[i];\n      const get = (key) => (col[key] > -1 ? cells[col[key]] : '');\n      const name = clean(get('university'));\n      const rowNo = toNumber(get('row_no'));\n      if (!name || rowNo === null) continue; // title / trailing numbered empties\n\n      const lang = parseLanguage(get('language'));\n      const gpa = parseGpa(get('gpa'), def.gpaScale);\n      const dobRaw = clean(get('dob'));\n      const deadlineRaw = clean(get('deadline'));\n      const deadlineDates = parseDeadlineDates(deadlineRaw);\n      // degree_track: Masters tab has an explicit Degree column; Bachelors is\n      // fixed; KLP/EAP rows are EAP unless KLP is named in the row.\n      const degreeTrack = tab === 'MASTERS'\n        ? normalizeDegree(get('degree'), tab)\n        : tab === 'BACHELORS'\n          ? 'BACHELOR'\n          : (/\\bKLP\\b/i.test(name + ' ' + clean(get('language'))) ? 'KLP' : 'EAP');\n      const key = universityKey(name);\n      const collisionSeed = [clean(get('location')), clean(get('language')), clean(get('visa'))].join('|');\n\n      rows.push({\n        university_row_id: stableId(tab + '-' + key + '-' + (degreeTrack || 'NA'), collisionSeed),\n        sheet_tab: tab,\n        row_no: rowNo,\n        university_name: name,\n        university_key: key,\n        location: clean(get('location')),\n        degree_track: degreeTrack,\n        visa_type: clean(get('visa')),\n        language_req_raw: clean(get('language')),\n        language_test: lang.test,\n        language_min: lang.min,\n        toefl_min: lang.toefl,\n        topik_min: lang.topik,\n        moi_accepted: lang.moi,\n        dob_req_raw: dobRaw,\n        birth_year_min: parseBirthYear(dobRaw),\n        gpa_req_raw: clean(get('gpa')),\n        gpa_min_5: gpa.min5,\n        gpa_min_4: gpa.min4,\n        deadline_raw: deadlineRaw,\n        deadline_dates: deadlineDates.length ? JSON.stringify(deadlineDates) : '',\n        tuition_json: JSON.stringify(parseMajorsTuition(get('majors'))),\n        language_tuition: clean(get('language_tuition')),\n        scholarship_raw: clean(get('scholarship')),\n        fee_application: clean(get('fee_application')),\n        fee_admission: clean(get('fee_admission')),\n        fee_housing: clean(get('housing')),\n        fee_insurance: clean(get('insurance')),\n        remarks: clean(get('remarks')),\n        source_url: opts.sourceUrl,\n        active: true,\n        synced_at: opts.nowIso\n      });\n    }\n    return rows;\n  }\n\n  // Parse all three tab CSV exports. Returns { rows, problems }.\n  function syncAll(files, opts) {\n    const options = Object.assign({ nowIso: new Date().toISOString(), sourceUrl: '' }, opts || {});\n    const rows = [];\n    const problems = [];\n    const defs = [\n      ['KLP_EAP', files && files.klpEap],\n      ['BACHELORS', files && files.bachelors],\n      ['MASTERS', files && files.masters]\n    ];\n    for (const def of defs) {\n      const parsed = parseTab(def[0], def[1], options);\n      if (!parsed.length) problems.push(def[0]);\n      for (const r of parsed) rows.push(r);\n    }\n    return { rows, problems };\n  }\n\n  // ---------------------------------------------------------------------------\n  // eg_requirements derivation — keeps EG · 04 Eligibility working unchanged\n  // ---------------------------------------------------------------------------\n  function programFor(row) {\n    if (row.sheet_tab === 'MASTERS') return 'MASTER';\n    if (row.sheet_tab === 'BACHELORS') return 'BACHELOR';\n    return row.degree_track === 'KLP' ? 'KLP' : 'EAP';\n  }\n\n  function deriveRequirement(row, opts) {\n    const options = opts || {};\n    const now = options.nowIso || row.synced_at || new Date().toISOString();\n    const sourceUrl = options.sourceUrl || row.source_url || '';\n    const programId = programFor(row);\n\n    // GPA: prefer the 4.0-scale figure, fall back to the 5.0-scale one. The\n    // eligibility engine normalises both linearly, so either is comparable.\n    let gpaMin = null;\n    let gpaScale = null;\n    if (row.gpa_min_4 !== null && row.gpa_min_4 !== undefined) {\n      gpaMin = row.gpa_min_4;\n      gpaScale = 4;\n    } else if (row.gpa_min_5 !== null && row.gpa_min_5 !== undefined) {\n      gpaMin = row.gpa_min_5;\n      gpaScale = 5;\n    }\n\n    // Language: an explicit IELTS minimum becomes the criterion. MOI-accepted\n    // rows get no language criterion (the engine treats blank as \"no\n    // criterion\", never as zero). TOPIK becomes the Korean criterion.\n    const hasLanguage = row.language_test === 'IELTS' && row.language_min !== null && row.language_min !== undefined && !row.moi_accepted;\n    const topik = row.topik_min;\n\n    const deadlineDates = (() => {\n      try { return JSON.parse(row.deadline_dates || '[]'); } catch (e) { return []; }\n    })();\n    // The legacy `deadline` field is the nearest upcoming round; if every\n    // published round is in the past, the latest one is kept so the evidence\n    // is not lost. The full list travels in `deadline_dates` for the engine.\n    const todayIso = String(options.nowIso || now).slice(0, 10);\n    const sortedDates = deadlineDates.slice().sort();\n    const upcoming = sortedDates.filter((d) => d >= todayIso);\n    const deadline = upcoming.length\n      ? upcoming[0]\n      : (sortedDates.length ? sortedDates[sortedDates.length - 1] : '');\n\n    const notes = [];\n    if (row.moi_accepted) notes.push('MOI accepted per sheet — no English criterion set');\n    if (row.toefl_min !== null && row.toefl_min !== undefined) notes.push('TOEFL ' + row.toefl_min + ' mentioned');\n    if (row.sheet_tab === 'MASTERS' && row.degree_track === 'MASTER+PHD') notes.push('Sheet lists PhD too — counselor confirms');\n\n    // No parsable criterion at all → the row would auto-pass every student.\n    // Deactivate for review instead of inventing thresholds.\n    const hasCriterion = gpaMin !== null || hasLanguage || topik !== null;\n    const active = hasCriterion;\n    if (!active) notes.push('needs_review: no parsable criterion in sheet row');\n\n    return {\n      requirement_id: 'SHEET-' + row.university_row_id,\n      university_id: row.university_key,\n      university_name: row.university_name,\n      program_id: programId,\n      intake: '*',\n      gpa_min: gpaMin,\n      gpa_scale: gpaScale,\n      language_test: hasLanguage ? 'IELTS' : '',\n      language_min: hasLanguage ? row.language_min : null,\n      // MOI acceptance replaces an English test: carrying a TOEFL minimum next\n      // to it would fail a student the sheet says is admitted without a test.\n      toefl_min: row.moi_accepted ? null : (row.toefl_min === undefined ? null : row.toefl_min),\n      moi_accepted: row.moi_accepted === true,\n      birth_year_min: row.birth_year_min === undefined ? null : row.birth_year_min,\n      korean_required: topik !== null,\n      korean_min: topik,\n      backlogs_max: null,\n      work_experience_required: false,\n      work_years_min: null,\n      portfolio_required: false,\n      interview_required: false,\n      research_required: false,\n      deadline: deadline,\n      deadline_dates: deadlineDates.length ? JSON.stringify(sortedDates) : '',\n      tuition_usd: null,\n      scholarship_available: !isBlank(row.scholarship_raw),\n      extra_criteria_json: '[]',\n      source: sourceUrl,\n      active: active,\n      effective_from: '',\n      effective_to: '',\n      notes: notes.join('; ').slice(0, 1000),\n      updated_at: now\n    };\n  }\n\n  EG.sheetsync = {\n    parseCsv,\n    parseTab,\n    syncAll,\n    deriveRequirement,\n    programFor,\n    universityKey,\n    parseLanguage,\n    parseGpa,\n    parseBirthYear,\n    parseDeadlineDates,\n    parseMajorsTuition,\n    parseKrw,\n    hash\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.sheetsync;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\n// One CSV per tab; the HTTP nodes return { data: '<csv text>' }.\nfunction csv(name) {\n  try {\n    const j = $(name).first().json;\n    return j && typeof j.data === 'string' ? j.data : '';\n  } catch (e) { return ''; }\n}\nconst sourceUrl = 'https://docs.google.com/spreadsheets/d/' + String($env.EG_SHEET_ID || '1c5ztMTalK5YlvQE8oOvwxn5WkI-VgpmGRjYvZX8RccM') + '/edit';\nconst res = EG.sheetsync.syncAll({\n  klpEap: csv('Fetch KLP EAP'),\n  bachelors: csv('Fetch Bachelors'),\n  masters: csv('Fetch Masters')\n}, { nowIso: new Date().toISOString(), sourceUrl });\n// Hard-fail on an empty tab: a renamed column or removed tab must alert the\n// error workflow instead of silently wiping the eligibility knowledge base.\nif (res.problems.length) {\n  throw new Error('sheet_sync_tab_failed: ' + res.problems.join(',') + ' parsed 0 rows');\n}\nreturn res.rows.map((row) => ({ json: row }));"
+      },
+      "id": "408b9b7b-3a07-5d27-80d7-6dbf755fd1b2",
+      "name": "Parse & Format",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1020,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_universities"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "university_row_id",
+              "condition": "isNotEmpty"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 500
+      },
+      "id": "e7c49f5a-f8b5-5b01-82e9-027ea553056e",
+      "name": "Get Previous Universities",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        840
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_universities"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "university_row_id",
+              "condition": "eq",
+              "keyValue": "={{ $json.university_row_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": null,
+          "schema": [
+            {
+              "id": "university_row_id",
+              "displayName": "university_row_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sheet_tab",
+              "displayName": "sheet_tab",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "row_no",
+              "displayName": "row_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "university_name",
+              "displayName": "university_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "university_key",
+              "displayName": "university_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "location",
+              "displayName": "location",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "degree_track",
+              "displayName": "degree_track",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "visa_type",
+              "displayName": "visa_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "language_req_raw",
+              "displayName": "language_req_raw",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "language_test",
+              "displayName": "language_test",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "language_min",
+              "displayName": "language_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "toefl_min",
+              "displayName": "toefl_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "topik_min",
+              "displayName": "topik_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "moi_accepted",
+              "displayName": "moi_accepted",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "dob_req_raw",
+              "displayName": "dob_req_raw",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "birth_year_min",
+              "displayName": "birth_year_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "gpa_req_raw",
+              "displayName": "gpa_req_raw",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "gpa_min_5",
+              "displayName": "gpa_min_5",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "gpa_min_4",
+              "displayName": "gpa_min_4",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "deadline_raw",
+              "displayName": "deadline_raw",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "deadline_dates",
+              "displayName": "deadline_dates",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tuition_json",
+              "displayName": "tuition_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "language_tuition",
+              "displayName": "language_tuition",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "scholarship_raw",
+              "displayName": "scholarship_raw",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "fee_application",
+              "displayName": "fee_application",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "fee_admission",
+              "displayName": "fee_admission",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "fee_housing",
+              "displayName": "fee_housing",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "fee_insurance",
+              "displayName": "fee_insurance",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "remarks",
+              "displayName": "remarks",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "source_url",
+              "displayName": "source_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "synced_at",
+              "displayName": "synced_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "e87a4ebe-abc0-542f-b114-97a76cc16f4b",
+      "name": "Upsert Universities",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1260,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/sheetsync.cjs =====\n// ============================================================================\n//  Endow Global Education — Google Sheet sync parsing (lib/sheetsync.cjs)\n//\n//  Pure functions. No Node APIs; safe inside an n8n Code node.\n//\n//  Converts the raw CSV exports of the \"South Korea University Information\n//  List by Endow\" spreadsheet (3 tabs: D-4 KLP & EAP, D-2-2 Bachelors,\n//  D-2-3 Masters) into:\n//    · `eg_universities` rows — a structured daily mirror of every sheet row\n//    · derived `eg_requirements` rows — so EG · 04 Eligibility keeps working\n//      unchanged against the sheet as the source of truth\n//\n//  Parsing rules are documented in docs/sheet-sync.md. Raw cell text is always\n//  preserved in a *_raw column; parsed values never overwrite the raw evidence.\n//  A value is never invented: unparsable fields stay blank and the derived\n//  requirement row is deactivated for counselor review.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // ---------------------------------------------------------------------------\n  // small local helpers (self-contained; no dependency on EG.util)\n  // ---------------------------------------------------------------------------\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function clean(v) {\n    // trim + collapse whitespace; '—', '--', '-' are sheet blanks\n    const s = String(v === null || v === undefined ? '' : v).replace(/\\u00a0/g, ' ').trim();\n    if (!s || /^[—–-]+$/.test(s)) return '';\n    return s;\n  }\n\n  function toNumber(v) {\n    const s = clean(v);\n    if (!s) return null;\n    const n = Number(String(s).replace(/[^0-9.+-]/g, ''));\n    return Number.isFinite(n) ? n : null;\n  }\n\n  // FNV-1a 32-bit hex — same algorithm as EG.util.hash\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  // ---------------------------------------------------------------------------\n  // CSV — RFC-4180 style: quoted fields, embedded commas/newlines/quotes\n  // ---------------------------------------------------------------------------\n  function parseCsv(text) {\n    const rows = [];\n    let row = [];\n    let field = '';\n    let inQuotes = false;\n    const s = String(text || '');\n    for (let i = 0; i < s.length; i++) {\n      const c = s[i];\n      if (inQuotes) {\n        if (c === '\"') {\n          if (s[i + 1] === '\"') { field += '\"'; i++; }\n          else inQuotes = false;\n        } else field += c;\n      } else if (c === '\"') inQuotes = true;\n      else if (c === ',') { row.push(field); field = ''; }\n      else if (c === '\\r') { if (s[i + 1] === '\\n') i++; row.push(field); field = ''; if (row.length > 1 || (row[0] || '').trim() !== '') rows.push(row); row = []; }\n      else if (c === '\\n') { row.push(field); field = ''; if (row.length > 1 || (row[0] || '').trim() !== '') rows.push(row); row = []; }\n      else field += c;\n    }\n    row.push(field);\n    if (row.length > 1 || (row[0] || '').trim() !== '') rows.push(row);\n    return rows;\n  }\n\n  function normalizeHeader(h) {\n    return String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');\n  }\n\n  // Resolve tab columns. Candidates are tried in order: exact → startsWith →\n  // includes, so 'gpa' can match both 'gpareq' and 'cgpareq'.\n  function pickColumn(norms, candidates) {\n    for (const cand of candidates) {\n      const hit = norms.find((n) => n.norm === cand);\n      if (hit) return hit.idx;\n    }\n    for (const cand of candidates) {\n      const hit = norms.find((n) => n.norm.indexOf(cand) === 0);\n      if (hit) return hit.idx;\n    }\n    for (const cand of candidates) {\n      const hit = norms.find((n) => n.norm.indexOf(cand) > -1);\n      if (hit) return hit.idx;\n    }\n    return -1;\n  }\n\n  // ---------------------------------------------------------------------------\n  // field parsers\n  // ---------------------------------------------------------------------------\n  const MONTHS = {\n    jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8,\n    sep: 9, sept: 9, oct: 10, nov: 11, dec: 12\n  };\n\n  function resolveMonth(word) {\n    const w = String(word || '').toLowerCase().replace(/\\./g, '');\n    if (!w) return null;\n    if (MONTHS[w]) return MONTHS[w];\n    for (const k of Object.keys(MONTHS)) {\n      if (w.indexOf(k) === 0) return MONTHS[k];\n    }\n    return null;\n  }\n\n  const MONTH_RE = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t)?(?:ember)?|sept|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';\n\n  // 'YYYY-MM-DD' strings for every dated range found that carries an explicit\n  // year. Yearless ranges ('19 October - 30 October') are deliberately ignored:\n  // guessing a year would fabricate a deadline.\n  function parseDeadlineDates(raw) {\n    const s = String(raw || '');\n    if (!s) return [];\n    const out = [];\n    const pad = (n) => (n < 10 ? '0' + n : String(n));\n    const push = (y, m, d) => {\n      if (!y || !m || !Number.isFinite(d) || d < 1 || d > 31) return;\n      const iso = y + '-' + pad(m) + '-' + pad(d);\n      if (out.indexOf(iso) < 0) out.push(iso);\n    };\n    // '12 October 2026' and '07–14 October 2026' (day(s) first)\n    const dayFirst = new RegExp('(\\\\d{1,2})(?:\\\\s*[–—-]\\\\s*(\\\\d{1,2}))?\\\\s*' + MONTH_RE + '\\\\.?,?\\\\s*((?:19|20)\\\\d{2})', 'gi');\n    let m;\n    while ((m = dayFirst.exec(s)) !== null) {\n      const y = Number(m[4]);\n      const mo = resolveMonth(m[3]);\n      push(y, mo, Number(m[1]));\n      push(y, mo, Number(m[2]));\n    }\n    // 'Oct 22 - Nov 13, 2026' and 'Nov 16, 2026' (month first)\n    const monthFirst = new RegExp(MONTH_RE + '\\\\.?\\\\s*(\\\\d{1,2})(?:\\\\s*[–—-]\\\\s*(?:' + MONTH_RE + '\\\\.?\\\\s*)?(\\\\d{1,2}))?\\\\s*,?\\\\s*((?:19|20)\\\\d{2})', 'gi');\n    while ((m = monthFirst.exec(s)) !== null) {\n      const y = Number(m[5]);\n      const mo1 = resolveMonth(m[1]);\n      push(y, mo1, Number(m[2]));\n      push(y, m[3] ? resolveMonth(m[3]) : mo1, Number(m[4]));\n    }\n    out.sort();\n    return out;\n  }\n\n  // \"1996 / 32 years old limit\" → earliest birth year mentioned (born in/after)\n  function parseBirthYear(raw) {\n    const years = String(raw || '').match(/\\b(?:19|20)\\d{2}\\b/g);\n    if (!years || !years.length) return null;\n    return Math.min.apply(null, years.map(Number));\n  }\n\n  // GPA text → { min5, min4 }. Handles the dual-scale convention\n  // \"4 or Above out of 5 | 3 or above out of 4\". A single bare number uses the\n  // tab's default scale (Masters CGPA → 4.0; other tabs → 5.0). \"No minimum\"\n  // means no criterion.\n  function parseGpa(raw, defaultScale) {\n    const s = String(raw || '');\n    if (!s || /no\\s*minimum/i.test(s)) return { min5: null, min4: null };\n    let min5 = null;\n    let min4 = null;\n    const pair = /([\\d.]+)\\s*(?:or\\s*above|and\\s*above)?\\s*out of\\s*([45])/gi;\n    let m;\n    while ((m = pair.exec(s)) !== null) {\n      const v = Number(m[1]);\n      if (!Number.isFinite(v)) continue;\n      if (m[2] === '5') min5 = v; else min4 = v;\n    }\n    if (min5 === null && min4 === null) {\n      const bare = s.match(/\\b\\d+(?:\\.\\d+)?\\b/g);\n      const vals = (bare || []).map(Number).filter((v) => v > 0 && v <= 5);\n      if (vals.length) {\n        if (defaultScale === 4) min4 = vals[0]; else min5 = vals[0];\n      }\n    }\n    return { min5, min4 };\n  }\n\n  function parseToeflMin(raw) {\n    const m = String(raw || '').match(/toefl\\D{0,15}(\\d{2,3})/i);\n    if (!m) return null;\n    const n = Number(m[1]);\n    return n >= 30 && n <= 120 ? n : null;\n  }\n\n  function parseTopikMin(raw) {\n    const m = String(raw || '').match(/topik\\D{0,12}(\\d)/i);\n    return m ? Number(m[1]) : null;\n  }\n\n  // English requirement text → { test, min, toefl, topik, moi }\n  function parseLanguage(raw) {\n    const s = String(raw || '');\n    const lower = s.toLowerCase();\n    const moi = lower.indexOf('without ielts') > -1 || /\\bmoi\\b/.test(lower);\n    const topik = parseTopikMin(s);\n    const toefl = parseToeflMin(s);\n    let test = '';\n    let min = null;\n    const mIelts = s.match(/ielts\\D{0,20}?([4-8](?:\\.\\d{1,2})?)/i);\n    if (mIelts) {\n      test = 'IELTS';\n      min = Number(mIelts[1]);\n    } else {\n      const mBare = s.match(/\\b([4-8](?:\\.\\d)?)\\b/);\n      if (mBare) {\n        test = 'IELTS';\n        min = Number(mBare[1]);\n      }\n    }\n    if (!test && topik !== null) test = 'TOPIK';\n    if (!test && /cefr/i.test(s)) test = 'CEFR';\n    return { test, min, toefl, topik, moi };\n  }\n\n  // '38,00,000' → 3800000 (Indian/lakh grouping), '₩1.8M' → 1800000\n  function parseKrw(text) {\n    const s = String(text || '');\n    if (!s) return null;\n    const mM = s.match(/([\\d.]+)\\s*[Mm]\\b/);\n    if (mM) return Math.round(Number(mM[1]) * 1000000);\n    const digits = s.replace(/[^0-9]/g, '');\n    if (!digits) return null;\n    const n = Number(digits);\n    return Number.isFinite(n) && n > 0 ? n : null;\n  }\n\n  // Bullet/major list cell → [{ major, krw, bdt }]\n  // Handles every convention the sheet uses:\n  //   '• Public Administration — 38,00,000 ( 316716.78 BDT )'   (dash, same line)\n  //   '• Global Education — 34,26,000 ( 285545.18 BDT )'        (BDT on a\n  //   continuation line starting with '(')\n  //   '• International Business (AI & IT) 3.5 lakh BDT'         (no dash, BDT only)\n  //   '🌎 Global MBA'                                           (emoji bullets)\n  function parseMajorsTuition(cell) {\n    const s = String(cell || '');\n    if (!s) return [];\n    const entries = [];\n    for (const rawLine of s.split(/\\r?\\n/)) {\n      const line = clean(rawLine);\n      if (!line) continue;\n      // continuation: a parenthesised BDT/fee tail belongs to the previous entry\n      if (/^\\(/.test(line) && entries.length) {\n        entries[entries.length - 1] += ' ' + line;\n        continue;\n      }\n      for (const piece of line.split(/\\u2022|•/)) {\n        const cleaned = clean(piece.replace(/^[^A-Za-z0-9(]+/, ''));\n        if (cleaned && !/^[—–-]+$/.test(cleaned)) entries.push(cleaned);\n      }\n    }\n    const out = [];\n    for (const entry of entries) {\n      const parts = entry.split(/\\s[—–]\\s|\\s+-\\s+|\\s+—\\s+/);\n      let major = '';\n      let rest = '';\n      if (parts.length > 1) {\n        major = clean(parts[0]).replace(/\\s*\\(.*?BDT\\s*\\)\\s*$/i, '').trim();\n        rest = parts.slice(1).join(' — ');\n      } else {\n        // no dash: a digit starts the tuition tail\n        const cut = entry.search(/\\d/);\n        if (cut > -1) {\n          major = clean(entry.slice(0, cut));\n          rest = entry.slice(cut);\n        } else {\n          major = clean(entry);\n        }\n      }\n      if (!major) continue;\n      const krwSource = (rest.split(/\\(+/)[0] || '');\n      const krw = /bdt|lakh/i.test(krwSource) ? null : parseKrw(krwSource);\n      const mBdt = rest.match(/([\\d.,]+)\\s*(?:lakh\\s*)?bdt/i);\n      let bdt = null;\n      if (mBdt) {\n        bdt = Number(mBdt[1].replace(/,/g, ''));\n        if (/lakh/i.test(mBdt[0])) bdt = bdt * 100000;\n      }\n      out.push({ major, krw: krw || null, bdt: bdt || null });\n    }\n    return out;\n  }\n\n  // ---------------------------------------------------------------------------\n  // tabs\n  // ---------------------------------------------------------------------------\n  const TAB_DEFS = {\n    KLP_EAP: {\n      cols: {\n        row_no: ['no'],\n        university: ['university'],\n        location: ['location'],\n        language: ['languagetrack', 'language'],\n        dob: ['dob'],\n        gpa: ['gpa'],\n        visa: ['visa'],\n        majors: ['pathwaymajors', 'majors'],\n        language_tuition: ['d4languagetuition', 'languagetuition'],\n        scholarship: [],\n        deadline: [],\n        housing: ['housing'],\n        insurance: ['insurance'],\n        fee_application: ['applicationfee'],\n        fee_admission: ['admissionfee'],\n        remarks: ['remarks']\n      },\n      gpaScale: 5\n    },\n    BACHELORS: {\n      cols: {\n        row_no: ['no'],\n        university: ['university'],\n        location: ['location'],\n        language: ['ielts', 'language'],\n        dob: ['dob'],\n        gpa: ['gpa'],\n        visa: [],\n        majors: ['majors'],\n        language_tuition: [],\n        scholarship: ['scholarship'],\n        deadline: ['applicationdeadline', 'deadline'],\n        housing: ['housing'],\n        insurance: ['insurance'],\n        fee_application: ['applicationfee'],\n        fee_admission: ['admissionfee'],\n        remarks: ['remarks']\n      },\n      gpaScale: 5\n    },\n    MASTERS: {\n      cols: {\n        row_no: ['no'],\n        university: ['university'],\n        location: ['location'],\n        language: ['ielts', 'englishtrack', 'language'],\n        dob: ['dob'],\n        gpa: ['cgpa', 'gpa'],\n        visa: [],\n        degree: ['degree'],\n        majors: ['majors'],\n        language_tuition: [],\n        scholarship: ['scholarship'],\n        deadline: ['applicationdeadline', 'deadline'],\n        housing: ['housing'],\n        insurance: ['insurance'],\n        fee_application: ['applicationfee'],\n        fee_admission: ['admissionfee'],\n        remarks: ['remarks']\n      },\n      gpaScale: 4\n    }\n  };\n\n  function universityKey(name) {\n    let n = String(name || '').toUpperCase();\n    n = n.replace(/\\([^)]*\\)/g, ' ');\n    n = n.replace(/\\bEAP\\s*\\+?\\s*BACHELORS?\\b|\\bEAP\\b|\\bKLP\\b|\\bE-?VISA\\b|\\bREGIONAL\\b|\\b2\\s*YEARS?\\b/g, ' ');\n    n = n.replace(/[^A-Z0-9]/g, '');\n    return n || 'UNKNOWN';\n  }\n\n  function normalizeDegree(value, tab) {\n    const v = clean(value);\n    if (tab === 'MASTERS') {\n      if (/phd/i.test(v)) return 'MASTER+PHD';\n      if (/master/i.test(v)) return 'MASTER';\n      return v ? 'MASTER' : '';\n    }\n    if (tab === 'BACHELORS') return 'BACHELOR';\n    return v; // KLP_EAP: degree lives in the Language/Track text\n  }\n\n  function parseTab(tab, csv, opts) {\n    const def = TAB_DEFS[tab];\n    if (!def || isBlank(csv)) return [];\n    const grid = parseCsv(csv);\n    // header row = first row containing a 'university' cell\n    let headerIdx = -1;\n    for (let i = 0; i < Math.min(grid.length, 6); i++) {\n      if (grid[i].some((c) => normalizeHeader(c).indexOf('university') > -1)) { headerIdx = i; break; }\n    }\n    if (headerIdx < 0) return [];\n    const norms = grid[headerIdx]\n      .map((c, idx) => ({ idx, norm: normalizeHeader(c) }))\n      .filter((n) => n.norm !== '');\n    const col = {};\n    for (const key of Object.keys(def.cols)) col[key] = pickColumn(norms, def.cols[key]);\n\n    const rows = [];\n    // Stable ids: a row keeps its identity when a new row is inserted above it\n    // in the sheet. Positional ids (`MASTERS-03`) shifted on every insert and\n    // orphaned the derived requirement rows. Collisions (the same university\n    // and degree track twice) get a short hash of the distinguishing cells.\n    const usedIds = new Set();\n    const stableId = (base, seed) => {\n      let id = base;\n      if (usedIds.has(id)) id = base + '-' + hash(base + '|' + seed).slice(0, 4);\n      let n = 2;\n      while (usedIds.has(id)) id = base + '-' + n++;\n      usedIds.add(id);\n      return id;\n    };\n    for (let i = headerIdx + 1; i < grid.length; i++) {\n      const cells = grid[i];\n      const get = (key) => (col[key] > -1 ? cells[col[key]] : '');\n      const name = clean(get('university'));\n      const rowNo = toNumber(get('row_no'));\n      if (!name || rowNo === null) continue; // title / trailing numbered empties\n\n      const lang = parseLanguage(get('language'));\n      const gpa = parseGpa(get('gpa'), def.gpaScale);\n      const dobRaw = clean(get('dob'));\n      const deadlineRaw = clean(get('deadline'));\n      const deadlineDates = parseDeadlineDates(deadlineRaw);\n      // degree_track: Masters tab has an explicit Degree column; Bachelors is\n      // fixed; KLP/EAP rows are EAP unless KLP is named in the row.\n      const degreeTrack = tab === 'MASTERS'\n        ? normalizeDegree(get('degree'), tab)\n        : tab === 'BACHELORS'\n          ? 'BACHELOR'\n          : (/\\bKLP\\b/i.test(name + ' ' + clean(get('language'))) ? 'KLP' : 'EAP');\n      const key = universityKey(name);\n      const collisionSeed = [clean(get('location')), clean(get('language')), clean(get('visa'))].join('|');\n\n      rows.push({\n        university_row_id: stableId(tab + '-' + key + '-' + (degreeTrack || 'NA'), collisionSeed),\n        sheet_tab: tab,\n        row_no: rowNo,\n        university_name: name,\n        university_key: key,\n        location: clean(get('location')),\n        degree_track: degreeTrack,\n        visa_type: clean(get('visa')),\n        language_req_raw: clean(get('language')),\n        language_test: lang.test,\n        language_min: lang.min,\n        toefl_min: lang.toefl,\n        topik_min: lang.topik,\n        moi_accepted: lang.moi,\n        dob_req_raw: dobRaw,\n        birth_year_min: parseBirthYear(dobRaw),\n        gpa_req_raw: clean(get('gpa')),\n        gpa_min_5: gpa.min5,\n        gpa_min_4: gpa.min4,\n        deadline_raw: deadlineRaw,\n        deadline_dates: deadlineDates.length ? JSON.stringify(deadlineDates) : '',\n        tuition_json: JSON.stringify(parseMajorsTuition(get('majors'))),\n        language_tuition: clean(get('language_tuition')),\n        scholarship_raw: clean(get('scholarship')),\n        fee_application: clean(get('fee_application')),\n        fee_admission: clean(get('fee_admission')),\n        fee_housing: clean(get('housing')),\n        fee_insurance: clean(get('insurance')),\n        remarks: clean(get('remarks')),\n        source_url: opts.sourceUrl,\n        active: true,\n        synced_at: opts.nowIso\n      });\n    }\n    return rows;\n  }\n\n  // Parse all three tab CSV exports. Returns { rows, problems }.\n  function syncAll(files, opts) {\n    const options = Object.assign({ nowIso: new Date().toISOString(), sourceUrl: '' }, opts || {});\n    const rows = [];\n    const problems = [];\n    const defs = [\n      ['KLP_EAP', files && files.klpEap],\n      ['BACHELORS', files && files.bachelors],\n      ['MASTERS', files && files.masters]\n    ];\n    for (const def of defs) {\n      const parsed = parseTab(def[0], def[1], options);\n      if (!parsed.length) problems.push(def[0]);\n      for (const r of parsed) rows.push(r);\n    }\n    return { rows, problems };\n  }\n\n  // ---------------------------------------------------------------------------\n  // eg_requirements derivation — keeps EG · 04 Eligibility working unchanged\n  // ---------------------------------------------------------------------------\n  function programFor(row) {\n    if (row.sheet_tab === 'MASTERS') return 'MASTER';\n    if (row.sheet_tab === 'BACHELORS') return 'BACHELOR';\n    return row.degree_track === 'KLP' ? 'KLP' : 'EAP';\n  }\n\n  function deriveRequirement(row, opts) {\n    const options = opts || {};\n    const now = options.nowIso || row.synced_at || new Date().toISOString();\n    const sourceUrl = options.sourceUrl || row.source_url || '';\n    const programId = programFor(row);\n\n    // GPA: prefer the 4.0-scale figure, fall back to the 5.0-scale one. The\n    // eligibility engine normalises both linearly, so either is comparable.\n    let gpaMin = null;\n    let gpaScale = null;\n    if (row.gpa_min_4 !== null && row.gpa_min_4 !== undefined) {\n      gpaMin = row.gpa_min_4;\n      gpaScale = 4;\n    } else if (row.gpa_min_5 !== null && row.gpa_min_5 !== undefined) {\n      gpaMin = row.gpa_min_5;\n      gpaScale = 5;\n    }\n\n    // Language: an explicit IELTS minimum becomes the criterion. MOI-accepted\n    // rows get no language criterion (the engine treats blank as \"no\n    // criterion\", never as zero). TOPIK becomes the Korean criterion.\n    const hasLanguage = row.language_test === 'IELTS' && row.language_min !== null && row.language_min !== undefined && !row.moi_accepted;\n    const topik = row.topik_min;\n\n    const deadlineDates = (() => {\n      try { return JSON.parse(row.deadline_dates || '[]'); } catch (e) { return []; }\n    })();\n    // The legacy `deadline` field is the nearest upcoming round; if every\n    // published round is in the past, the latest one is kept so the evidence\n    // is not lost. The full list travels in `deadline_dates` for the engine.\n    const todayIso = String(options.nowIso || now).slice(0, 10);\n    const sortedDates = deadlineDates.slice().sort();\n    const upcoming = sortedDates.filter((d) => d >= todayIso);\n    const deadline = upcoming.length\n      ? upcoming[0]\n      : (sortedDates.length ? sortedDates[sortedDates.length - 1] : '');\n\n    const notes = [];\n    if (row.moi_accepted) notes.push('MOI accepted per sheet — no English criterion set');\n    if (row.toefl_min !== null && row.toefl_min !== undefined) notes.push('TOEFL ' + row.toefl_min + ' mentioned');\n    if (row.sheet_tab === 'MASTERS' && row.degree_track === 'MASTER+PHD') notes.push('Sheet lists PhD too — counselor confirms');\n\n    // No parsable criterion at all → the row would auto-pass every student.\n    // Deactivate for review instead of inventing thresholds.\n    const hasCriterion = gpaMin !== null || hasLanguage || topik !== null;\n    const active = hasCriterion;\n    if (!active) notes.push('needs_review: no parsable criterion in sheet row');\n\n    return {\n      requirement_id: 'SHEET-' + row.university_row_id,\n      university_id: row.university_key,\n      university_name: row.university_name,\n      program_id: programId,\n      intake: '*',\n      gpa_min: gpaMin,\n      gpa_scale: gpaScale,\n      language_test: hasLanguage ? 'IELTS' : '',\n      language_min: hasLanguage ? row.language_min : null,\n      // MOI acceptance replaces an English test: carrying a TOEFL minimum next\n      // to it would fail a student the sheet says is admitted without a test.\n      toefl_min: row.moi_accepted ? null : (row.toefl_min === undefined ? null : row.toefl_min),\n      moi_accepted: row.moi_accepted === true,\n      birth_year_min: row.birth_year_min === undefined ? null : row.birth_year_min,\n      korean_required: topik !== null,\n      korean_min: topik,\n      backlogs_max: null,\n      work_experience_required: false,\n      work_years_min: null,\n      portfolio_required: false,\n      interview_required: false,\n      research_required: false,\n      deadline: deadline,\n      deadline_dates: deadlineDates.length ? JSON.stringify(sortedDates) : '',\n      tuition_usd: null,\n      scholarship_available: !isBlank(row.scholarship_raw),\n      extra_criteria_json: '[]',\n      source: sourceUrl,\n      active: active,\n      effective_from: '',\n      effective_to: '',\n      notes: notes.join('; ').slice(0, 1000),\n      updated_at: now\n    };\n  }\n\n  EG.sheetsync = {\n    parseCsv,\n    parseTab,\n    syncAll,\n    deriveRequirement,\n    programFor,\n    universityKey,\n    parseLanguage,\n    parseGpa,\n    parseBirthYear,\n    parseDeadlineDates,\n    parseMajorsTuition,\n    parseKrw,\n    hash\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.sheetsync;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\n// Every mirrored row also produces a stable eg_requirements row.\nconst out = [];\nfor (const item of $input.all()) {\n  const u = item.json || {};\n  if (!u.university_row_id) continue;\n  out.push({ json: EG.sheetsync.deriveRequirement(u) });\n}\nreturn out;"
+      },
+      "id": "37e17379-e484-5d5f-b3d7-a47c01f41f34",
+      "name": "Derive Requirements",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1500,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_requirements"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "requirement_id",
+              "condition": "eq",
+              "keyValue": "={{ $json.requirement_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": null,
+          "schema": [
+            {
+              "id": "requirement_id",
+              "displayName": "requirement_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "university_id",
+              "displayName": "university_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "university_name",
+              "displayName": "university_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "program_id",
+              "displayName": "program_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "intake",
+              "displayName": "intake",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "gpa_min",
+              "displayName": "gpa_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "gpa_scale",
+              "displayName": "gpa_scale",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "language_test",
+              "displayName": "language_test",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "language_min",
+              "displayName": "language_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "toefl_min",
+              "displayName": "toefl_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "moi_accepted",
+              "displayName": "moi_accepted",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "birth_year_min",
+              "displayName": "birth_year_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "korean_required",
+              "displayName": "korean_required",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "korean_min",
+              "displayName": "korean_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "backlogs_max",
+              "displayName": "backlogs_max",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "work_experience_required",
+              "displayName": "work_experience_required",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "work_years_min",
+              "displayName": "work_years_min",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "portfolio_required",
+              "displayName": "portfolio_required",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "interview_required",
+              "displayName": "interview_required",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "research_required",
+              "displayName": "research_required",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "deadline",
+              "displayName": "deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "deadline_dates",
+              "displayName": "deadline_dates",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tuition_usd",
+              "displayName": "tuition_usd",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "scholarship_available",
+              "displayName": "scholarship_available",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "extra_criteria_json",
+              "displayName": "extra_criteria_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "effective_from",
+              "displayName": "effective_from",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "effective_to",
+              "displayName": "effective_to",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "updated_at",
+              "displayName": "updated_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a534fd42-1851-5b76-877f-3cca3c554b5c",
+      "name": "Upsert Requirements",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1740,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_universities"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "synced_at",
+              "condition": "lt",
+              "keyValue": "={{ $('Parse & Format').first().json.synced_at }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "active": false
+          },
+          "schema": [
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "d1e71500-8496-5602-bab3-b60faad44dd9",
+      "name": "Deactivate Removed Universities",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        640
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_requirements"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "source",
+              "condition": "eq",
+              "keyValue": "={{ $('Parse & Format').first().json.source_url }}"
+            },
+            {
+              "keyName": "updated_at",
+              "condition": "lt",
+              "keyValue": "={{ $('Parse & Format').first().json.synced_at }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "active": false
+          },
+          "schema": [
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b8676541-6d22-5862-aa54-ec65c50cd8ef",
+      "name": "Deactivate Removed Requirements",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        840
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst rows = $('Parse & Format').all().map((i) => i.json).filter((r) => r && r.university_row_id);\nconst byTab = {};\nfor (const r of rows) byTab[r.sheet_tab] = (byTab[r.sheet_tab] || 0) + 1;\nreturn [{ json: { ok: true, universities: rows.length, by_tab: byTab, synced_at: rows.length ? rows[0].synced_at : '' } }];"
+      },
+      "id": "56472c47-09c9-54be-9899-efd6025c31e8",
+      "name": "Sync Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2220,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst before = $('Get Previous Universities').all().map((i) => i.json).filter((r) => r && r.university_row_id);\nconst after = $('Parse & Format').all().map((i) => i.json).filter((r) => r && r.university_row_id);\nconst keyOf = (r) => String(r.university_row_id);\nconst beforeMap = {};\nfor (const r of before) beforeMap[keyOf(r)] = r;\nconst afterMap = {};\nfor (const r of after) afterMap[keyOf(r)] = r;\nconst added = after.filter((r) => !beforeMap[keyOf(r)]).map((r) => r.university_name || keyOf(r));\nconst removed = before.filter((r) => r.active !== false && !afterMap[keyOf(r)]).map((r) => r.university_name || keyOf(r));\nconst fields = ['gpa_min_4', 'gpa_min_5', 'language_min', 'toefl_min', 'moi_accepted', 'birth_year_min', 'deadline_dates', 'tuition_json'];\nconst changed = [];\nfor (const r of after) {\n  const old = beforeMap[keyOf(r)];\n  if (!old) continue;\n  const diff = fields.filter((f) => String(old[f] === undefined ? '' : old[f]) !== String(r[f] === undefined ? '' : r[f]));\n  if (diff.length) changed.push((r.university_name || keyOf(r)) + ' (' + diff.join(', ') + ')');\n}\nconst lines = [];\nif (added.length) lines.push('Added: ' + added.slice(0, 10).join('; '));\nif (removed.length) lines.push('Removed: ' + removed.slice(0, 10).join('; '));\nif (changed.length) lines.push('Changed: ' + changed.slice(0, 10).join('; '));\nif (!lines.length) return [{ json: { changed: false, digest: '' } }];\nreturn [{ json: { changed: true, digest: 'Sheet sync diff (' + after.length + ' rows):\\n' + lines.join('\\n') } }];"
+      },
+      "id": "0592e420-8405-5f4d-9979-84d0138c2202",
+      "name": "Build Sheet Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2460,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "d0f73096-2aca-59d7-852a-d02db8fd67e4",
+              "leftValue": "={{ $json.changed && !!$env.EG_OPS_WEBHOOK_URL }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "12a10187-4c49-5f70-8c67-20ce0fe2c9dc",
+      "name": "IF Digest Ops",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2700,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.EG_OPS_WEBHOOK_URL }}",
+        "authentication": "none",
+        "options": {
+          "timeout": 20000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $('Build Sheet Digest').first().json.digest }) }}"
+      },
+      "id": "44e1974a-0806-5a45-bb40-cf0c8789db29",
+      "name": "Post Sheet Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2940,
+        640
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: $('Sync Summary').first().json }];"
+      },
+      "id": "99ad83f8-6cf5-52fb-830c-dcc5a7a5e573",
+      "name": "Sync Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3180,
+        640
+      ]
+    }
+  ],
+  "connections": {
+    "Daily 11:59 AM": {
+      "main": [
+        [
+          {
+            "node": "Get Previous Universities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Run": {
+      "main": [
+        [
+          {
+            "node": "Get Previous Universities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Webhook": {
+      "main": [
+        [
+          {
+            "node": "Sync Auth",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Auth": {
+      "main": [
+        [
+          {
+            "node": "IF Sync Authorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Sync Authorized": {
+      "main": [
+        [
+          {
+            "node": "Get Previous Universities",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Previous Universities": {
+      "main": [
+        [
+          {
+            "node": "IF Sheet Configured",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Sheet Configured": {
+      "main": [
+        [
+          {
+            "node": "Fetch KLP EAP",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Bachelors",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Masters",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Missing Sheet Id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch KLP EAP": {
+      "main": [
+        [
+          {
+            "node": "Merge Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Bachelors": {
+      "main": [
+        [
+          {
+            "node": "Merge Sheets",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Fetch Masters": {
+      "main": [
+        [
+          {
+            "node": "Merge Sheets",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Merge Sheets": {
+      "main": [
+        [
+          {
+            "node": "Parse & Format",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Format": {
+      "main": [
+        [
+          {
+            "node": "Upsert Universities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Universities": {
+      "main": [
+        [
+          {
+            "node": "Derive Requirements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Derive Requirements": {
+      "main": [
+        [
+          {
+            "node": "Upsert Requirements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Requirements": {
+      "main": [
+        [
+          {
+            "node": "Deactivate Removed Universities",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deactivate Removed Universities": {
+      "main": [
+        [
+          {
+            "node": "Deactivate Removed Requirements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deactivate Removed Requirements": {
+      "main": [
+        [
+          {
+            "node": "Sync Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Summary": {
+      "main": [
+        [
+          {
+            "node": "Build Sheet Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Sheet Digest": {
+      "main": [
+        [
+          {
+            "node": "IF Digest Ops",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Digest Ops": {
+      "main": [
+        [
+          {
+            "node": "Post Sheet Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sync Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Sheet Digest": {
+      "main": [
+        [
+          {
+            "node": "Sync Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Dhaka",
+    "saveDataSuccessExecution": "none",
+    "saveExecutionProgress": false,
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "endow-kr"
+  },
+  "tags": []
+}

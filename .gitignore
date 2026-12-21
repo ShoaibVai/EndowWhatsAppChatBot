@@ -1,0 +1,33 @@
+# secrets
+.env
+.env.local
+*.secret
+
+# local state
+.tmp/
+backups/
+archive/
+
+# training data: WhatsApp exports, labels and review sheets contain student PII
+data/training/
+
+# node
+node_modules/
+npm-debug.log*
+
+# editors / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# local scratch / one-off diagnostics (not part of the public repo)
+tools/tmp-*
+tools/probe-*
+tools/mcp-calls-*
+deploy-output.txt
+*.log
+
+# generated QA artefacts (regenerate with npm run fixtures / build-final-report)
+tests/transcripts/
+tests/reports/

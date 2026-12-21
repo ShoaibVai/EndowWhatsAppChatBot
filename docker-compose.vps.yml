@@ -1,0 +1,73 @@
+# ============================================================================
+#  Endow Global Education — VPS override (host nginx terminates TLS)
+#
+#  Used on 203.0.113.10 where nginx already owns :80/:443.
+#    docker compose -f docker-compose.yml -f docker-compose.vps.yml up -d
+#
+#  Differences from the base file:
+#    · Caddy is disabled — host nginx + certbot provide TLS.
+#    · n8n is published on 127.0.0.1:5678 only; nginx proxies the vhost.
+#    · WAHA is published on 127.0.0.1:3010 (port 3000 is taken on this host).
+#    · Lead-forwarding env is passed through to the workflows ($env.*).
+# ============================================================================
+
+services:
+  caddy:
+    profiles:
+      - production-only
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:3.4.1
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      N8N_HOST: ${N8N_HOST}
+      N8N_PROTOCOL: https
+      WEBHOOK_URL: https://${N8N_HOST}/
+      N8N_WEBHOOK_URL: https://${N8N_HOST}/
+      N8N_EDITOR_BASE_URL: https://${N8N_HOST}
+      N8N_PROXY_HOPS: "1"
+      N8N_SECURE_COOKIE: "true"
+      # --- lead forwarding to the CRM (EG · 10) ---
+      EG_LEAD_SYNC_ENABLED: ${EG_LEAD_SYNC_ENABLED:-true}
+      EG_LEAD_API_URL: ${EG_LEAD_API_URL:-}
+      EG_LEAD_API_TOKEN: ${EG_LEAD_API_TOKEN:-}
+      EG_LEAD_SYNC_ON: ${EG_LEAD_SYNC_ON:-final,update}
+      EG_LEAD_SOURCE_SLUG: ${EG_LEAD_SOURCE_SLUG:-whatsapp}
+      EG_LEAD_SOURCE_ID: ${EG_LEAD_SOURCE_ID:-}
+      EG_LEAD_CAMPAIGN: ${EG_LEAD_CAMPAIGN:-}
+      EG_LEAD_BRANCH_REF: ${EG_LEAD_BRANCH_REF:-}
+      EG_LEAD_BRANCH_ID: ${EG_LEAD_BRANCH_ID:-}
+      EG_LEAD_COLLECTED_BY_REF: ${EG_LEAD_COLLECTED_BY_REF:-}
+      EG_LEAD_COLLECTED_BY_ID: ${EG_LEAD_COLLECTED_BY_ID:-}
+      EG_LEAD_SYNC_MAX_ATTEMPTS: ${EG_LEAD_SYNC_MAX_ATTEMPTS:-4}
+      EG_LEAD_SYNC_TIMEOUT_MS: ${EG_LEAD_SYNC_TIMEOUT_MS:-10000}
+      EG_LEAD_INCLUDE_META: ${EG_LEAD_INCLUDE_META:-true}
+      EG_LEAD_STRICT_ENUMS: ${EG_LEAD_STRICT_ENUMS:-false}
+
+  # The worker must run the exact same n8n build as the main process.
+  n8n-worker:
+    image: docker.n8n.io/n8nio/n8n:3.4.1
+    command: worker --concurrency=10
+    environment:
+      EG_LEAD_SYNC_ENABLED: ${EG_LEAD_SYNC_ENABLED:-true}
+      EG_LEAD_API_URL: ${EG_LEAD_API_URL:-}
+      EG_LEAD_API_TOKEN: ${EG_LEAD_API_TOKEN:-}
+      EG_LEAD_SYNC_ON: ${EG_LEAD_SYNC_ON:-final,update}
+      EG_LEAD_SOURCE_SLUG: ${EG_LEAD_SOURCE_SLUG:-whatsapp}
+      EG_LEAD_SOURCE_ID: ${EG_LEAD_SOURCE_ID:-}
+      EG_LEAD_CAMPAIGN: ${EG_LEAD_CAMPAIGN:-}
+      EG_LEAD_BRANCH_REF: ${EG_LEAD_BRANCH_REF:-}
+      EG_LEAD_BRANCH_ID: ${EG_LEAD_BRANCH_ID:-}
+      EG_LEAD_COLLECTED_BY_REF: ${EG_LEAD_COLLECTED_BY_REF:-}
+      EG_LEAD_COLLECTED_BY_ID: ${EG_LEAD_COLLECTED_BY_ID:-}
+      EG_LEAD_SYNC_MAX_ATTEMPTS: ${EG_LEAD_SYNC_MAX_ATTEMPTS:-4}
+      EG_LEAD_SYNC_TIMEOUT_MS: ${EG_LEAD_SYNC_TIMEOUT_MS:-10000}
+      EG_LEAD_INCLUDE_META: ${EG_LEAD_INCLUDE_META:-true}
+      EG_LEAD_STRICT_ENUMS: ${EG_LEAD_STRICT_ENUMS:-false}
+
+  waha:
+    ports:
+      - "127.0.0.1:3010:3000"
+    environment:
+      WAHA_BASE_URL: https://${WAHA_HOST}

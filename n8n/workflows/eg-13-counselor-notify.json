@@ -1,0 +1,964 @@
+{
+  "name": "EG · 13 Counselor Notify",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EG · 13 Counselor Notify\n\nCalled after an assignment (auto or admin override) by **EG · 05** and\n**EG · 09**. It sends the assigned counselor a short WhatsApp brief and logs it\nin `eg_messages` with a stable id: `counselor-notify-<assignment_id>`.\n\n* `EG_COUNSELOR_NOTIFY_ENABLED=false` disables delivery.\n* The chat id comes from `wa_number`, then `phone` (01…, 880…, +880…, 00…).\n* No number → `skipped` with a reason; the assignment itself never fails.\n* A previously sent notice is not sent twice; a failed one may be retried.\n* The brief contains only verified student facts and never promises admission.",
+        "width": 700,
+        "height": 340,
+        "color": 4
+      },
+      "id": "e99285b7-eb0b-568b-bb87-50f8576ca122",
+      "name": "Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        40,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "eg-counselor-notify",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "777fe13d-28bf-5c69-bb00-2be83ee2ba8f",
+      "name": "Counselor Notify Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        40,
+        440
+      ],
+      "webhookId": "eg-counselor-notify"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst expected = String($env.WEBHOOK_SHARED_SECRET || '');\nconst internal = String($env.EG_INTERNAL_TOKEN || '');\nconst h = $json.headers || {};\nconst got = String(h['x-eg-token'] || h['X-EG-Token'] || '');\nconst authorized = (expected.length > 0 && EG.util.safeEqual(got, expected))\n  || (internal.length > 0 && EG.util.safeEqual(got, internal));\nconst b = $json.body || {};\nreturn [{ json: {\n  authorized,\n  enabled: String($env.EG_COUNSELOR_NOTIFY_ENABLED || 'true') !== 'false',\n  assignment_id: String(b.assignment_id || ''),\n  student_id: String(b.student_id || ''),\n  counselor_id: String(b.counselor_id || ''),\n  conversation_id: String(b.conversation_id || ''),\n  kind: String(b.kind || 'assignment'),\n  question: String(b.question || ''),\n  phone: String(b.phone || ''),\n  update: (b.update && typeof b.update === 'object') ? b.update : {}\n} }];"
+      },
+      "id": "9fc25a4c-d23f-5295-a2f2-3516fdd4880e",
+      "name": "Init",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "746b0945-2e4f-5207-8efa-aab023041a1e",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "e5fceb84-7676-5a42-9be4-62c0b76cf249",
+      "name": "IF Authorized",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: false, status: 'unauthorized' } }];"
+      },
+      "id": "3fe8ac9c-0a5b-5f83-b83d-c16381f3e728",
+      "name": "Unauthorized",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "fc1b30c6-8e57-5bf0-a9ea-a80b1863b093",
+              "leftValue": "={{ $json.enabled }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "896daa37-1b79-5d9e-a5e9-704f808ecfe2",
+      "name": "IF Notify Enabled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: false, status: 'disabled', reason: 'EG_COUNSELOR_NOTIFY_ENABLED=false' } }];"
+      },
+      "id": "b8aeef9d-2107-56b9-9e31-7106eaeca472",
+      "name": "Disabled Out",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_assignments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "assignment_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.assignment_id }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "49d7e8bb-9922-5b59-8c16-4e9e8061b8b2",
+      "name": "Get Assignment",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        760,
+        640
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_students"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "student_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.student_id }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "3828189a-23d1-5648-b397-37cef03394e1",
+      "name": "Get Notice Student",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1000,
+        640
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_counselors"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "counselor_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.counselor_id }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "dabbb9df-bdaa-5406-a160-0188702c21b1",
+      "name": "Get Notice Counselor",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        640
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_conversations"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "conversation_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Init\").first().json.conversation_id }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "9fe1f5a8-9526-5758-89e7-f609f233d862",
+      "name": "Get Notice Conversation",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1480,
+        640
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\n// ===== lib/notify.cjs =====\n// ============================================================================\n//  Counselor notification — deterministic, staff-facing.\n//\n//  Pure: builds the WhatsApp chat id from the counselor row and a short brief\n//  from values already verified by the student. It never invents a fact and\n//  never promises admission. Delivery and logging live in EG · 13.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n  const U = EG.util;\n\n  // Accepts 01XXXXXXXXX, 8801XXXXXXXXX, +880…, 00…, or a full WAHA id.\n  function chatIdFor(counselor) {\n    const c = counselor || {};\n    const raw = U.str(c.wa_number || c.phone).trim();\n    if (!raw) return '';\n    if (/@(c\\.us|s\\.whatsapp\\.net)$/i.test(raw)) return raw;\n    let digits = U.digits(raw);\n    if (!digits) return '';\n    if (digits.indexOf('00') === 0) digits = digits.slice(2);\n    if (digits.length === 11 && digits.charAt(0) === '0') digits = '880' + digits.slice(1);\n    else if (digits.length === 10 && digits.charAt(0) === '1') digits = '880' + digits;\n    if (digits.length < 8 || digits.length > 15) return '';\n    return digits + '@c.us';\n  }\n\n  function messageId(assignment) {\n    const id = U.str(assignment && (assignment.assignment_id || assignment.id));\n    return id ? 'counselor-notify-' + id : '';\n  }\n\n  // A WhatsApp @lid hidden id is NOT a phone number. Never present one as a\n  // phone line; callers fall back to \"not provided\".\n  function cleanPhone(v) {\n    const s = U.str(v);\n    if (!s || /@lid/i.test(s)) return '';\n    return s.replace(/@.*$/, '');\n  }\n\n  function updateMessageId(input) {\n    const p = input || {};\n    const seed = U.str(p.conversation_id || p.student_id || p.chat_id) || 'unknown';\n    const stamp = U.num(p.now, Date.now());\n    return 'counselor-update-' + seed + '-' + stamp;\n  }\n\n  function brief(input) {\n    const p = input || {};\n    const s = p.student || {};\n    const a = p.assignment || {};\n    const c = p.counselor || {};\n    const conv = p.conversation || {};\n    const lines = ['New WhatsApp lead assigned to you.'];\n    lines.push('Name: ' + (U.str(s.full_name || s.preferred_name) || 'not provided'));\n    const program = [U.str(s.target_program || a.program), U.str(s.programme_field), U.str(s.target_intake) ? 'intake ' + U.str(s.target_intake) : ''].filter(Boolean).join(' · ');\n    if (program) lines.push('Programme: ' + program);\n    const phone = cleanPhone(s.phone) || cleanPhone(s.wa_chat_id);\n    lines.push('Phone: ' + (phone || 'not provided'));\n    const edu = [];\n    if (U.str(s.highest_education || s.last_education)) edu.push(U.str(s.highest_education || s.last_education));\n    if (s.gpa !== null && s.gpa !== undefined && s.gpa !== '') edu.push('GPA ' + s.gpa + (s.gpa_scale ? '/' + s.gpa_scale : ''));\n    if (U.str(s.english_test)) edu.push(U.str(s.english_test) + (U.str(s.english_score) ? ' ' + s.english_score : ''));\n    if (edu.length) lines.push('Education: ' + edu.join(' · '));\n    if (U.str(s.eligibility_status)) lines.push('Preliminary eligibility: ' + U.str(s.eligibility_status));\n    if (U.str(conv.conversation_id || s.wa_chat_id)) lines.push('Chat: ' + U.str(conv.conversation_id || s.wa_chat_id));\n    if (U.str(a.assignment_id)) lines.push('Assignment: ' + U.str(a.assignment_id));\n    if (U.str(c.name)) lines.push('Counselor: ' + U.str(c.name));\n    lines.push('Open the chat and reply to the student.');\n    return lines.join('\\n').slice(0, 1200);\n  }\n\n  function shouldSend(input) {\n    const p = input || {};\n    if (p.enabled === false) return { ok: false, reason: 'disabled' };\n    const a = p.assignment || {};\n    if (!U.str(a.assignment_id)) return { ok: false, reason: 'no_assignment' };\n    if (U.str(a.status) && U.str(a.status) !== 'assigned') return { ok: false, reason: 'not_assigned' };\n    const chatId = chatIdFor(p.counselor);\n    if (!chatId) return { ok: false, reason: 'no_counselor_number' };\n    return { ok: true, reason: 'ok', chatId: chatId };\n  }\n\n  // counselor_update: the student sent name/phone (or a language-switch\n  // request) while the conversation is AI-paused for a counselor. There may\n  // be no usable assignment row on this path, so only enablement and a\n  // reachable counselor number are required. The caller must resolve the\n  // counselor row (counselor_id) - the assignment id alone is not enough to\n  // find the counselor's WhatsApp number.\n  function updateBrief(input) {\n    const p = input || {};\n    const s = p.student || {};\n    const a = p.assignment || {};\n    const c = p.counselor || {};\n    const conv = p.conversation || {};\n    const upd = p.update || {};\n    const name = U.str(upd.full_name || upd.name || s.full_name || s.preferred_name) || 'not provided';\n    const phone = cleanPhone(upd.phone || s.phone) || cleanPhone(s.wa_chat_id) || 'not provided';\n    const lines = ['Student update (AI paused):'];\n    lines.push('Name: ' + name);\n    lines.push('Phone: ' + phone);\n    const lang = U.str(upd.language || upd.language_change || upd.preferred_language);\n    if (lang) lines.push('Language: ' + lang);\n    const skip = { full_name: 1, name: 1, phone: 1, language: 1, language_change: 1, preferred_language: 1 };\n    for (const k of Object.keys(upd)) {\n      if (skip[k]) continue;\n      const v = upd[k];\n      if (v === null || v === undefined || v === '') continue;\n      lines.push('Update ' + k + ': ' + (typeof v === 'object' ? JSON.stringify(v) : String(v)));\n    }\n    if (U.str(conv.conversation_id || s.wa_chat_id)) lines.push('Chat: ' + U.str(conv.conversation_id || s.wa_chat_id));\n    if (U.str(a.assignment_id)) lines.push('Assignment: ' + U.str(a.assignment_id));\n    if (U.str(c.name)) lines.push('Counselor: ' + U.str(c.name));\n    lines.push('The student wrote while AI was paused. Please reply in the chat.');\n    return lines.join('\\n').slice(0, 1200);\n  }\n\n  function shouldSendUpdate(input) {\n    const p = input || {};\n    if (p.enabled === false) return { ok: false, reason: 'disabled' };\n    const chatId = chatIdFor(p.counselor);\n    if (!chatId) return { ok: false, reason: 'no_counselor_number' };\n    return { ok: true, reason: 'ok', chatId: chatId };\n  }\n\n  function contactLine(student, phone) {\n    const p = cleanPhone(phone) || cleanPhone(student && (student.phone || student.wa_chat_id));\n    return p || 'not provided';\n  }\n\n  function questionLine(question) {\n    const q = U.str(question).replace(/\\s+/g, ' ').trim();\n    return q ? q.slice(0, 600) : 'not captured';\n  }\n\n  function complexMessageId(input) {\n    const p = input || {};\n    const id = U.str(p.assignment_id || p.conversation_id);\n    return id ? 'complex-handoff-' + id : '';\n  }\n\n  function wrongChannelMessageId(input) {\n    const p = input || {};\n    const seed = U.str(p.conversation_id || p.student_id) || 'unknown';\n    return 'wrong-channel-' + seed + '-' + U.hash(U.normalizeText(U.str(p.question) || ''));\n  }\n\n  // Sent to the named complex-question counselor after the lead is handed over.\n  function complexBrief(input) {\n    const p = input || {};\n    const s = p.student || {};\n    const a = p.assignment || {};\n    const c = p.counselor || {};\n    const conv = p.conversation || {};\n    const lines = ['New question handed over to you.'];\n    lines.push('Name: ' + (U.str(s.full_name || s.preferred_name) || 'not provided'));\n    lines.push('Phone: ' + contactLine(s, p.phone));\n    const program = [U.str(s.target_program || a.program), U.str(s.programme_field), U.str(s.target_intake) ? 'intake ' + U.str(s.target_intake) : ''].filter(Boolean).join(' · ');\n    if (program) lines.push('Programme: ' + program);\n    lines.push('Question: ' + questionLine(p.question));\n    if (U.str(conv.conversation_id || s.wa_chat_id)) lines.push('Chat: ' + U.str(conv.conversation_id || s.wa_chat_id));\n    if (U.str(a.assignment_id)) lines.push('Assignment: ' + U.str(a.assignment_id));\n    if (U.str(c.name)) lines.push('Counselor: ' + U.str(c.name));\n    lines.push('This lead is now assigned to you. Please contact them.');\n    return lines.join('\\n').slice(0, 1200);\n  }\n\n  // Sent to the lead's existing counselor when the student writes to the bot\n  // channel instead of their counselor's channel.\n  function wrongChannelBrief(input) {\n    const p = input || {};\n    const s = p.student || {};\n    const a = p.assignment || {};\n    const c = p.counselor || {};\n    const conv = p.conversation || {};\n    const lines = ['Wrong WhatsApp channel'];\n    lines.push('Your assigned student wrote to the bot channel instead of your chat.');\n    lines.push('Name: ' + (U.str(s.full_name || s.preferred_name) || 'not provided'));\n    lines.push('Phone: ' + contactLine(s, p.phone));\n    lines.push('Question: ' + questionLine(p.question));\n    if (U.str(conv.conversation_id || s.wa_chat_id)) lines.push('Chat: ' + U.str(conv.conversation_id || s.wa_chat_id));\n    if (U.str(a.assignment_id)) lines.push('Assignment: ' + U.str(a.assignment_id));\n    if (U.str(c.name)) lines.push('Counselor: ' + U.str(c.name));\n    lines.push('Please follow up with the student directly. The bot will not reply.');\n    return lines.join('\\n').slice(0, 1200);\n  }\n\n  EG.notify = {\n    chatIdFor, messageId, brief, shouldSend, updateBrief, shouldSendUpdate, updateMessageId,\n    complexMessageId, wrongChannelMessageId, complexBrief, wrongChannelBrief, cleanPhone\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.notify;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nconst init = $('Init').first().json;\nconst a = $('Get Assignment').first().json || {};\nconst s = $('Get Notice Student').first().json || {};\nconst c = $('Get Notice Counselor').first().json || {};\nconst conv = $('Get Notice Conversation').first().json || {};\nif (init.kind === 'complex_question') {\n  const checkC = EG.notify.shouldSendUpdate({ enabled: init.enabled, counselor: c });\n  if (!checkC.ok) return [{ json: { ok: false, reason: checkC.reason } }];\n  return [{ json: {\n    ok: true,\n    kind: 'complex_question',\n    chatId: checkC.chatId,\n    text: EG.notify.complexBrief({ student: s, conversation: conv, assignment: a, counselor: c, question: init.question, phone: init.phone }),\n    message_id: EG.notify.complexMessageId({ assignment_id: a.assignment_id || init.assignment_id, conversation_id: init.conversation_id || conv.conversation_id || s.wa_chat_id }),\n    assignment_id: a.assignment_id || init.assignment_id || '',\n    counselor_id: a.counselor_id || init.counselor_id || c.counselor_id || '',\n    student_id: init.student_id || a.student_id || s.student_id || '',\n    conversation_id: init.conversation_id || a.conversation_id || conv.conversation_id || s.wa_chat_id || ''\n  } }];\n}\nif (init.kind === 'wrong_channel') {\n  const checkW = EG.notify.shouldSendUpdate({ enabled: init.enabled, counselor: c });\n  if (!checkW.ok) return [{ json: { ok: false, reason: checkW.reason } }];\n  return [{ json: {\n    ok: true,\n    kind: 'wrong_channel',\n    chatId: checkW.chatId,\n    text: EG.notify.wrongChannelBrief({ student: s, conversation: conv, assignment: a, counselor: c, question: init.question, phone: init.phone }),\n    message_id: EG.notify.wrongChannelMessageId({ conversation_id: init.conversation_id || conv.conversation_id || s.wa_chat_id, student_id: init.student_id || s.student_id, question: init.question }),\n    assignment_id: a.assignment_id || init.assignment_id || '',\n    counselor_id: init.counselor_id || a.counselor_id || c.counselor_id || '',\n    student_id: init.student_id || a.student_id || s.student_id || '',\n    conversation_id: init.conversation_id || a.conversation_id || conv.conversation_id || s.wa_chat_id || ''\n  } }];\n}\nif (init.kind === 'counselor_update') {\n  const checkU = EG.notify.shouldSendUpdate({ enabled: init.enabled, counselor: c, assignment: a });\n  if (!checkU.ok) return [{ json: { ok: false, reason: checkU.reason } }];\n  return [{ json: {\n    ok: true,\n    kind: 'counselor_update',\n    chatId: checkU.chatId,\n    text: EG.notify.updateBrief({ student: s, conversation: conv, assignment: a, counselor: c, update: init.update || {} }),\n    message_id: EG.notify.updateMessageId({ conversation_id: init.conversation_id || a.conversation_id || conv.conversation_id || s.wa_chat_id, student_id: init.student_id || a.student_id || s.student_id, now: Date.now() }),\n    assignment_id: a.assignment_id || init.assignment_id || '',\n    counselor_id: a.counselor_id || init.counselor_id || c.counselor_id || '',\n    student_id: init.student_id || a.student_id || s.student_id || '',\n    conversation_id: init.conversation_id || a.conversation_id || conv.conversation_id || s.wa_chat_id || ''\n  } }];\n}\nconst check = EG.notify.shouldSend({ enabled: init.enabled, assignment: a, counselor: c, student: s });\nif (!check.ok) return [{ json: { ok: false, reason: check.reason } }];\nreturn [{ json: {\n  ok: true,\n  chatId: check.chatId,\n  text: EG.notify.brief({ student: s, conversation: conv, assignment: a, counselor: c }),\n  message_id: EG.notify.messageId(a),\n  assignment_id: a.assignment_id,\n  counselor_id: a.counselor_id,\n  student_id: a.student_id || s.student_id,\n  conversation_id: a.conversation_id || conv.conversation_id || s.wa_chat_id\n} }];"
+      },
+      "id": "50ef4de1-c327-5e0e-8b49-03d175a799af",
+      "name": "Build Notice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1720,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "951da26f-340d-5d1e-bf2e-3d91c2e841ba",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "149dd990-99bf-53a3-ad45-1c391761a85b",
+      "name": "IF Notice Ready",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1960,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst b = $('Build Notice').first().json;\nreturn [{ json: { ok: false, status: 'skipped', reason: b.reason || 'not_ready' } }];"
+      },
+      "id": "ec610381-91cb-5ac2-9340-fcb177639c81",
+      "name": "Notice Skipped",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_messages"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "message_id",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Build Notice\").first().json.message_id }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "options": {},
+        "limit": 1
+      },
+      "id": "c3530f94-25c7-55d0-aa95-7b713c5d3bb3",
+      "name": "Get Prior Notice",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2200,
+        640
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ba09297b-2969-5f1d-92a5-f53ecd21cac6",
+              "leftValue": "={{ !$json.message_id || $json.status === 'error' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "612fff77-9625-5e07-92fd-d8e232b8b0e3",
+      "name": "IF Notice New",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2440,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f1c0e0a1-0003-4000-8000-000000000003",
+              "leftValue": "={{ String($env.EG_DRY_RUN || 'false') === 'true' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "eg-if-notice-dry-run",
+      "name": "IF Notice Dry Run",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2560,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { ok: true, sent: false, dry_run: true, error: '' } }];"
+      },
+      "id": "eg-notice-dry-run",
+      "name": "Notice Dry Run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2680,
+        860
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn [{ json: { ok: true, status: 'already_sent' } }];"
+      },
+      "id": "a47e05be-aa7e-5da3-8f81-cd62e6c28bda",
+      "name": "Notice Duplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2680,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://waha:3000/api/sendText",
+        "authentication": "none",
+        "options": {
+          "timeout": 10000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Api-Key",
+              "value": "={{ $env.WAHA_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ session: 'default', chatId: $('Build Notice').first().json.chatId, text: $('Build Notice').first().json.text }) }}"
+      },
+      "id": "3b84d53a-ff82-5e07-b351-90bd3109816e",
+      "name": "Send Counselor Text",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2680,
+        640
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ===== lib/util.cjs =====\n// ============================================================================\n//  Shared utilities — no Node APIs, safe inside an n8n Code node.\n//  Loaded by tests with require() and injected into Code nodes by the builder.\n// ============================================================================\n(function (root) {\n  const EG = (root.EG = root.EG || {});\n\n  // Bundled related questions: maximum 3 questions per message by default.\n  // EG · 02 and EG · 06 read the same constant so composer and guard stay aligned.\n  const MAX_QUESTIONS_DEFAULT = 3;\n\n  // Constant-time string compare. A plain `got === expected` exits on the\n  // first differing byte, which leaks the shared secret through timing.\n  // Length differences are folded into the accumulator, never returned early.\n  function safeEqual(a, b) {\n    const x = String(a === null || a === undefined ? '' : a);\n    const y = String(b === null || b === undefined ? '' : b);\n    let diff = x.length ^ y.length;\n    const len = Math.max(x.length, y.length);\n    for (let i = 0; i < len; i++) {\n      diff |= (i < x.length ? x.charCodeAt(i) : 0) ^ (i < y.length ? y.charCodeAt(i) : 0);\n    }\n    return diff === 0;\n  }\n\n  function isBlank(v) {\n    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');\n  }\n\n  function num(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? null : fallback;\n    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback === undefined ? null : fallback;\n    // A string with no digit at all (\"N/A\", \"not available\", \"abc\") is not zero.\n    // Number('') is 0, which used to turn a model's \"N/A\" into a 0.00 GPA.\n    const cleaned = String(v).replace(/[^0-9.+-]/g, '');\n    if (!/[0-9]/.test(cleaned)) return fallback === undefined ? null : fallback;\n    const n = Number(cleaned);\n    return Number.isFinite(n) ? n : fallback === undefined ? null : fallback;\n  }\n\n  function int(v, fallback) {\n    const n = num(v, null);\n    return n === null ? (fallback === undefined ? null : fallback) : Math.trunc(n);\n  }\n\n  function bool(v, fallback) {\n    if (typeof v === 'boolean') return v;\n    if (isBlank(v)) return fallback === undefined ? false : fallback;\n    const s = String(v).trim().toLowerCase();\n    if (['true', '1', 'yes', 'y', 'ha', 'hae', 'thik'].includes(s)) return true;\n    if (['false', '0', 'no', 'n', 'na', 'nah'].includes(s)) return false;\n    return fallback === undefined ? false : fallback;\n  }\n\n  function str(v, fallback) {\n    if (isBlank(v)) return fallback === undefined ? '' : fallback;\n    return String(v).trim();\n  }\n\n  function truncate(v, max) {\n    const s = String(v === null || v === undefined ? '' : v);\n    return s.length <= max ? s : s.slice(0, Math.max(0, max - 1)) + '…';\n  }\n\n  // FNV-1a 32-bit, hex. Enough for dedupe/anti-repeat keys; not security.\n  function hash(value) {\n    const s = typeof value === 'string' ? value : JSON.stringify(value);\n    let h = 0x811c9dc5;\n    for (let i = 0; i < s.length; i++) {\n      h ^= s.charCodeAt(i);\n      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;\n    }\n    return ('00000000' + h.toString(16)).slice(-8);\n  }\n\n  function normalizeText(v) {\n    return str(v).toLowerCase().replace(/\\s+/g, ' ').trim();\n  }\n\n  function normalizeKey(v) {\n    return normalizeText(v).replace(/[^a-z0-9\\u0980-\\u09ff]+/g, ' ').trim();\n  }\n\n  function parseJson(v, fallback) {\n    if (v === null || v === undefined) return fallback;\n    if (typeof v === 'object') return v;\n    try {\n      const s = String(v).trim();\n      if (!s) return fallback;\n      return JSON.parse(s);\n    } catch (e) {\n      return fallback;\n    }\n  }\n\n  function parseJsonObject(v, fallback) {\n    const parsed = parseJson(v, fallback === undefined ? {} : fallback);\n    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : (fallback === undefined ? {} : fallback);\n  }\n\n  function asArray(v, fallback) {\n    const fb = fallback === undefined ? [] : fallback;\n    if (Array.isArray(v)) return v;\n    if (isBlank(v)) return fb;\n    if (typeof v === 'string') {\n      const parsed = parseJson(v, null);\n      if (Array.isArray(parsed)) return parsed;\n      return v.split(',').map((x) => x.trim()).filter(Boolean);\n    }\n    return fb;\n  }\n\n  function unique(arr) {\n    const seen = new Set();\n    const out = [];\n    for (const x of arr || []) {\n      const k = typeof x === 'string' ? x : JSON.stringify(x);\n      if (!seen.has(k)) {\n        seen.add(k);\n        out.push(x);\n      }\n    }\n    return out;\n  }\n\n  function sortBy(arr, fn) {\n    return (arr || []).slice().sort((a, b) => {\n      const av = fn(a);\n      const bv = fn(b);\n      if (av < bv) return -1;\n      if (av > bv) return 1;\n      return 0;\n    });\n  }\n\n  function clamp(n, min, max) {\n    return Math.max(min, Math.min(max, n));\n  }\n\n  function nowMs() {\n    return Date.now();\n  }\n\n  function iso(ms) {\n    return new Date(ms === undefined ? Date.now() : ms).toISOString();\n  }\n\n  function ageFromDob(dob, atMs) {\n    const d = new Date(dob);\n    if (Number.isNaN(d.getTime())) return null;\n    const at = new Date(atMs === undefined ? Date.now() : atMs);\n    let age = at.getUTCFullYear() - d.getUTCFullYear();\n    const m = at.getUTCMonth() - d.getUTCMonth();\n    if (m < 0 || (m === 0 && at.getUTCDate() < d.getUTCDate())) age--;\n    return age >= 0 && age < 120 ? age : null;\n  }\n\n  function digits(v) {\n    return String(v === null || v === undefined ? '' : v).replace(/[^0-9]/g, '');\n  }\n\n  function escapeRe(v) {\n    return String(v).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n\n  function percent(part, total) {\n    if (!total) return 0;\n    return Math.round((part / total) * 100);\n  }\n\n  function first(arr) {\n    return Array.isArray(arr) && arr.length ? arr[0] : null;\n  }\n\n  function compactObject(obj) {\n    const out = {};\n    for (const k of Object.keys(obj || {})) {\n      if (obj[k] !== null && obj[k] !== undefined && obj[k] !== '') out[k] = obj[k];\n    }\n    return out;\n  }\n\n  function mergeDefined(base, patch) {\n    const out = Object.assign({}, base || {});\n    for (const k of Object.keys(patch || {})) {\n      if (patch[k] !== undefined) out[k] = patch[k];\n    }\n    return out;\n  }\n\n  function shortId(prefix) {\n    const p = prefix ? String(prefix) + '-' : '';\n    return p + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);\n  }\n\n  function stableStringify(value) {\n    if (value === null || typeof value !== 'object') return JSON.stringify(value);\n    if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';\n    return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';\n  }\n\n  function tokenize(v) {\n    return normalizeKey(v).split(' ').filter((w) => w.length > 2);\n  }\n\n  function includesAny(text, words) {\n    const t = normalizeText(text);\n    return (words || []).some((w) => t.includes(normalizeText(w)));\n  }\n\n  function formatList(items, max) {\n    const arr = (items || []).filter(Boolean);\n    if (!arr.length) return '';\n    const cut = max && arr.length > max ? arr.slice(0, max) : arr;\n    if (cut.length === 1) return cut[0];\n    if (cut.length === 2) return cut[0] + ' and ' + cut[1];\n    return cut.slice(0, -1).join(', ') + ', and ' + cut[cut.length - 1];\n  }\n\n  // Dhaka is a fixed UTC+6 offset (no DST), so a quiet-hours check needs no tz\n  // database and stays pure. Returns true when the local hour is inside\n  // [start, end), with wrap-around for the usual 22:00–09:00 window.\n  function quietHours(nowMs, start, end, offsetMinutes) {\n    const s = Number(start);\n    const e = Number(end);\n    if (!Number.isFinite(s) || !Number.isFinite(e) || s === e) return false;\n    const off = Number.isFinite(Number(offsetMinutes)) ? Number(offsetMinutes) : 360;\n    const local = new Date((nowMs === undefined ? Date.now() : Number(nowMs)) + off * 60 * 1000);\n    const hour = local.getUTCHours();\n    return s < e ? (hour >= s && hour < e) : (hour >= s || hour < e);\n  }\n\n  // Manager duty hours (Asia/Dhaka, fixed offset). While the human manager is\n  // on duty the bot stays silent; outside the shift and on the off day the\n  // bot handles every chat. Same pure-offset approach as quietHours.\n  const DUTY_OFF_DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };\n\n  function dutyOffDays(value) {\n    if (Array.isArray(value)) {\n      const arr = value.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6);\n      return arr.length ? unique(arr) : [5];\n    }\n    const blank = value === undefined || value === null || String(value).trim() === '';\n    if (blank) return [5];\n    const out = [];\n    for (const part of String(value).split(/[,\\s]+/)) {\n      const token = part.trim().toLowerCase();\n      if (!token) continue;\n      let d = null;\n      const key = token.slice(0, 3);\n      if (DUTY_OFF_DAY_NAMES[key] !== undefined && key.length >= 3) d = DUTY_OFF_DAY_NAMES[key];\n      else if (/^[0-6]$/.test(token)) d = Number(token);\n      if (d !== null && out.indexOf(d) < 0) out.push(d);\n    }\n    return out.length ? out : [5];\n  }\n\n  function dutyHour(value, fallback) {\n    if (isBlank(value)) return fallback;\n    const n = Number(value);\n    if (!Number.isFinite(n)) return fallback;\n    return ((Math.trunc(n) % 24) + 24) % 24;\n  }\n\n  function dutyState(nowMs, opts) {\n    const o = opts || {};\n    const enabled = o.enabled === undefined\n      ? true\n      : !(o.enabled === false || /^(false|0|no|off)$/i.test(String(o.enabled).trim()));\n    const start = dutyHour(o.start, 9);\n    const end = dutyHour(o.end, 18);\n    const offset = Number.isFinite(Number(o.offsetMinutes)) ? Number(o.offsetMinutes) : 360;\n    const offDays = dutyOffDays(o.offDays);\n    const at = nowMs === undefined ? Date.now() : Number(nowMs);\n    const local = new Date(at + offset * 60 * 1000);\n    const day = local.getUTCDay();\n    const msOfDay = ((local.getUTCHours() * 60 + local.getUTCMinutes()) * 60 + local.getUTCSeconds()) * 1000\n      + local.getUTCMilliseconds();\n    const dayStart = at - msOfDay;\n    const sMs = start * 60 * 60000;\n    const eMs = end * 60 * 60000;\n    const sameDay = start < end;\n    const valid = sMs !== eMs;\n    let inHours = false;\n    if (valid) inHours = sameDay ? (msOfDay >= sMs && msOfDay < eMs) : (msOfDay >= sMs || msOfDay < eMs);\n    // A shift that wraps past midnight belongs to the day it started on.\n    const shiftDay = (valid && !sameDay && msOfDay < eMs) ? (day + 6) % 7 : day;\n    const offDay = offDays.indexOf(day) >= 0;\n    const shiftDayOff = offDays.indexOf(shiftDay) >= 0;\n    const onDuty = enabled && valid && inHours && !shiftDayOff;\n    let shiftEnd = 0;\n    if (onDuty) {\n      if (sameDay) shiftEnd = dayStart + eMs;\n      else shiftEnd = msOfDay >= sMs ? dayStart + 86400000 + eMs : dayStart + eMs;\n    }\n    return {\n      enabled,\n      onDuty,\n      date: local.toISOString().slice(0, 10),\n      day,\n      shiftDay,\n      offDay,\n      isDutyDay: !offDay,\n      startHour: start,\n      endHour: end,\n      offDays,\n      offsetMinutes: offset,\n      crossesMidnight: valid && !sameDay,\n      shiftEndMs: shiftEnd,\n      todayStartMs: dayStart + sMs,\n      todayEndMs: dayStart + (sameDay ? eMs : 86400000 + eMs),\n      localDayStartMs: dayStart\n    };\n  }\n\n  // Reads the duty schedule from $env-style strings; every key is optional.\n  function dutyFromEnv(env, nowMs) {\n    const e = env || {};\n    const off = e.EG_DUTY_OFF_DAYS === undefined || String(e.EG_DUTY_OFF_DAYS).trim() === '' ? 'FRI' : e.EG_DUTY_OFF_DAYS;\n    return dutyState(nowMs, {\n      enabled: e.EG_DUTY_HOURS_ENABLED === undefined ? true : e.EG_DUTY_HOURS_ENABLED,\n      start: e.EG_DUTY_HOURS_START,\n      end: e.EG_DUTY_HOURS_END,\n      offDays: off,\n      offsetMinutes: e.EG_QUIET_HOURS_OFFSET_MIN === undefined || String(e.EG_QUIET_HOURS_OFFSET_MIN).trim() === ''\n        ? 360 : e.EG_QUIET_HOURS_OFFSET_MIN\n    });\n  }\n\n  // Evening catch-up: inbound text messages that arrived during a manager\n  // shift and were never answered. A message is answered when the manager\n  // wrote after it (a `human` row later in the chat) or when the bot sent a\n  // reply whose meta points at that message id. A reply to a message that\n  // arrived within the inbound debounce window (EG_DEBOUNCE_MS) also counts,\n  // because EG · 01 folds such a burst into the same turn. Returns one payload\n  // chunk per conversation, combining its unanswered messages into one turn.\n  function dutyUnanswered(messages, startMs, endMs, opts) {\n    const start = Number(startMs);\n    const end = Number(endMs);\n    const debounceMs = Number(opts && opts.debounceMs !== undefined ? opts.debounceMs : 3500);\n    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];\n    const rows = (messages || []).filter((r) => r && r.message_id && r.conversation_id\n      && String(r.conversation_id).indexOf('__') !== 0);\n    const groups = {};\n    for (const r of rows) {\n      const id = String(r.conversation_id);\n      (groups[id] = groups[id] || []).push(r);\n    }\n    const out = [];\n    for (const id of Object.keys(groups)) {\n      const list = groups[id].slice().sort((a, b) => {\n        const d = Number(a.created_ms || 0) - Number(b.created_ms || 0);\n        return d !== 0 ? d : String(a.message_id).localeCompare(String(b.message_id));\n      });\n      const answered = {};\n      const answeredTimes = [];\n      for (const m of list) {\n        if (m.direction !== 'out') continue;\n        const meta = parseJsonObject(m.meta_json, {});\n        if (meta.inbound_message_id) answered[String(meta.inbound_message_id)] = true;\n      }\n      for (const m of list) {\n        if (answered[String(m.message_id)]) answeredTimes.push(Number(m.created_ms || 0));\n      }\n      let lastHumanIndex = -1;\n      for (let i = 0; i < list.length; i++) if (list[i].direction === 'human') lastHumanIndex = i;\n      const pending = [];\n      for (let i = 0; i < list.length; i++) {\n        const m = list[i];\n        if (m.direction !== 'in') continue;\n        if (String(m.kind || 'text') !== 'text') continue;\n        const t = Number(m.created_ms || 0);\n        if (t < start || t >= end) continue;\n        if (answered[String(m.message_id)]) continue;\n        if (lastHumanIndex > i) continue;\n        // Same debounce burst as an answered message: EG · 01 already\n        // replied to it inside that turn, so it must not be sent again.\n        if (answeredTimes.some((x) => x >= t && x - t <= debounceMs)) continue;\n        pending.push(m);\n      }\n      if (!pending.length) continue;\n      const texts = pending.map((m) => String(m.body || '').trim()).filter(Boolean);\n      if (!texts.length) continue;\n      const newest = pending[pending.length - 1];\n      out.push({\n        chatId: id,\n        text: texts.join('\\n').slice(0, 8000),\n        waId: String(newest.message_id),\n        ts: Number(newest.wa_timestamp_ms || newest.created_ms || 0),\n        message_ids: pending.map((m) => String(m.message_id))\n      });\n    }\n    return out;\n  }\n\n  EG.util = {\n    MAX_QUESTIONS_DEFAULT,\n    // Global business rule: a lead must be 30 or younger.\n    MAX_LEAD_AGE: 30,\n    safeEqual, quietHours,\n    dutyOffDays, dutyState, dutyFromEnv, dutyUnanswered,\n    isBlank, num, int, bool, str, truncate, hash, normalizeText, normalizeKey,\n    parseJson, parseJsonObject, asArray, unique, sortBy, clamp, nowMs, iso,\n    ageFromDob, digits, escapeRe, percent, first, compactObject, mergeDefined,\n    shortId, stableStringify, tokenize, includesAny, formatList\n  };\n\n  if (typeof module !== 'undefined' && module.exports) module.exports = EG.util;\n})(typeof globalThis !== 'undefined' ? globalThis : this);\n\nfunction unwrap(v) {\n  if (Array.isArray(v)) return v.length ? v[0] : {};\n  if (v && v.body !== undefined) return v.body;\n  return v || {};\n}\nconst b = $('Build Notice').first().json;\nconst raw = unwrap($json);\nconst now = Date.now();\nconst err = raw.error ? String(raw.error.message || raw.error) : '';\nconst dry = raw.dry_run === true;\nconst waId = String(raw.id || (raw._data && raw._data.id) || (raw.key && raw.key.id) || (err ? '' : 'sent-' + now));\nreturn [{ json: {\n  ok: !err,\n  status: err ? 'error' : (dry ? 'dry_run' : 'sent'),\n  error: err,\n  row: {\n    message_id: b.message_id,\n    conversation_id: b.conversation_id,\n    student_id: b.student_id,\n    direction: 'system',\n    kind: 'counselor_notice',\n    body: b.text,\n    body_hash: EG.util.hash(b.text || ''),\n    status: err ? 'error' : (dry ? 'dry_run' : 'sent'),\n    spam_score: 0,\n    template_id: '',\n    ai_mode: 'system',\n    error: err,\n    wa_timestamp_ms: now,\n    created_ms: now,\n    execution_id: String($execution.id || ''),\n    meta_json: JSON.stringify({ counselor_id: b.counselor_id, assignment_id: b.assignment_id, chat_id: b.chatId, wa_message_id: waId })\n  }\n} }];"
+      },
+      "id": "d87479ca-2b7c-5b1f-acdc-db5b19d3db23",
+      "name": "Check Notice Send",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2920,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "eg_messages"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "message_id",
+              "condition": "eq",
+              "keyValue": "={{ $json.row.message_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "message_id": "={{ $json.row.message_id }}",
+            "conversation_id": "={{ $json.row.conversation_id }}",
+            "student_id": "={{ $json.row.student_id }}",
+            "direction": "={{ $json.row.direction }}",
+            "kind": "={{ $json.row.kind }}",
+            "body": "={{ $json.row.body }}",
+            "body_hash": "={{ $json.row.body_hash }}",
+            "status": "={{ $json.row.status }}",
+            "spam_score": "={{ $json.row.spam_score }}",
+            "template_id": "={{ $json.row.template_id }}",
+            "ai_mode": "={{ $json.row.ai_mode }}",
+            "error": "={{ $json.row.error }}",
+            "wa_timestamp_ms": "={{ $json.row.wa_timestamp_ms }}",
+            "created_ms": "={{ $json.row.created_ms }}",
+            "execution_id": "={{ $json.row.execution_id }}",
+            "meta_json": "={{ $json.row.meta_json }}"
+          },
+          "schema": [
+            {
+              "id": "message_id",
+              "displayName": "message_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "conversation_id",
+              "displayName": "conversation_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "student_id",
+              "displayName": "student_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "direction",
+              "displayName": "direction",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "body_hash",
+              "displayName": "body_hash",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "spam_score",
+              "displayName": "spam_score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "template_id",
+              "displayName": "template_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ai_mode",
+              "displayName": "ai_mode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "error",
+              "displayName": "error",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "wa_timestamp_ms",
+              "displayName": "wa_timestamp_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "created_ms",
+              "displayName": "created_ms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "execution_id",
+              "displayName": "execution_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "meta_json",
+              "displayName": "meta_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "3612b505-bf7c-58d6-a1eb-d7532b7ce6bf",
+      "name": "Log Notice",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3160,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst r = $('Check Notice Send').first().json;\nreturn [{ json: { ok: r.ok, status: r.status, error: r.error || '' } }];"
+      },
+      "id": "1de54db2-9487-579c-9d6f-51390ab67369",
+      "name": "Respond Notice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3400,
+        640
+      ]
+    }
+  ],
+  "connections": {
+    "Counselor Notify Webhook": {
+      "main": [
+        [
+          {
+            "node": "Init",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Init": {
+      "main": [
+        [
+          {
+            "node": "IF Authorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Authorized": {
+      "main": [
+        [
+          {
+            "node": "IF Notify Enabled",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Notify Enabled": {
+      "main": [
+        [
+          {
+            "node": "Get Assignment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Disabled Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Assignment": {
+      "main": [
+        [
+          {
+            "node": "Get Notice Student",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Notice Student": {
+      "main": [
+        [
+          {
+            "node": "Get Notice Counselor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Notice Counselor": {
+      "main": [
+        [
+          {
+            "node": "Get Notice Conversation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Notice Conversation": {
+      "main": [
+        [
+          {
+            "node": "Build Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Notice": {
+      "main": [
+        [
+          {
+            "node": "IF Notice Ready",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Notice Ready": {
+      "main": [
+        [
+          {
+            "node": "Get Prior Notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice Skipped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Prior Notice": {
+      "main": [
+        [
+          {
+            "node": "IF Notice New",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Notice New": {
+      "main": [
+        [
+          {
+            "node": "IF Notice Dry Run",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notice Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Notice Dry Run": {
+      "main": [
+        [
+          {
+            "node": "Notice Dry Run",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Counselor Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice Dry Run": {
+      "main": [
+        [
+          {
+            "node": "Check Notice Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Counselor Text": {
+      "main": [
+        [
+          {
+            "node": "Check Notice Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Notice Send": {
+      "main": [
+        [
+          {
+            "node": "Log Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Notice": {
+      "main": [
+        [
+          {
+            "node": "Respond Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Dhaka",
+    "saveDataSuccessExecution": "none",
+    "saveExecutionProgress": false,
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "endow-kr"
+  },
+  "tags": []
+}

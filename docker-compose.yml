@@ -1,0 +1,330 @@
+# ============================================================================
+#  Endow Global Education — South Korea admissions assistant
+#  Stack: Caddy (TLS) · n8n (orchestration) · WAHA (WhatsApp gateway) · Postgres
+#
+#  The compose project name is kept as `edubot` on purpose: renaming it creates
+#  new Docker volumes, which would lose the n8n database (Data Tables) and the
+#  WAHA session (QR login). The display names and application are Endow's.
+# ============================================================================
+
+name: edubot
+
+x-restart: &restart
+  restart: unless-stopped
+
+# Shared environment for the main process and every worker. Queue mode needs
+# both to see the same encryption key, database and Redis.
+x-n8n-environment: &n8n-environment
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: postgres
+  DB_POSTGRESDB_PORT: "5432"
+  DB_POSTGRESDB_DATABASE: n8n
+  DB_POSTGRESDB_USER: ${POSTGRES_USER:-edubot}
+  DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  DB_POSTGRESDB_SCHEMA: public
+  DB_POSTGRESDB_POOL_SIZE: ${DB_POSTGRESDB_POOL_SIZE:-10}
+  DB_POSTGRESDB_CONNECTION_TIMEOUT: ${DB_POSTGRESDB_CONNECTION_TIMEOUT:-30000}
+
+  EXECUTIONS_MODE: queue
+  QUEUE_BULL_REDIS_HOST: redis
+  QUEUE_BULL_REDIS_PORT: "6379"
+  QUEUE_HEALTH_CHECK_ACTIVE: "true"
+  N8N_RUNNERS_ENABLED: "true"
+  # n8n 3.x removed OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS (manual runs always
+  # go to workers in queue mode) and lowered the default task timeout to 60s.
+  # Keep the old 5-minute ceiling for the Code nodes.
+  N8N_RUNNERS_TASK_TIMEOUT: "300"
+  N8N_CONCURRENCY_PRODUCTION_LIMIT: ${N8N_CONCURRENCY_PRODUCTION_LIMIT:-10}
+
+  N8N_HOST: ${N8N_HOST:?set N8N_HOST in .env}
+  N8N_PORT: "5678"
+  N8N_PROTOCOL: https
+  WEBHOOK_URL: https://${N8N_HOST:?set N8N_HOST in .env}/
+  N8N_WEBHOOK_URL: https://${N8N_HOST:?set N8N_HOST in .env}/
+  N8N_EDITOR_BASE_URL: https://${N8N_HOST:?set N8N_HOST in .env}
+  N8N_PROXY_HOPS: "1"
+
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?set N8N_ENCRYPTION_KEY in .env}
+  N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+
+  GENERIC_TIMEZONE: ${TZ:-UTC}
+  TZ: ${TZ:-UTC}
+  N8N_DIAGNOSTICS_ENABLED: "false"
+  N8N_LOG_LEVEL: info
+  EXECUTIONS_DATA_PRUNE: "true"
+  # Hours to keep execution rows. n8n 3.4.1 queue mode stores every execution,
+  # including webhook payloads of successful runs (see docs/limitations.md 41),
+  # so this is the retention bound for that data.
+  EXECUTIONS_DATA_MAX_AGE: ${EXECUTIONS_DATA_MAX_AGE:-48}
+
+  EG_INTERNAL_BASE_URL: ${EG_INTERNAL_BASE_URL:-http://n8n:5678}
+  EG_LLM_BASE_URL: ${EG_LLM_BASE_URL:?set EG_LLM_BASE_URL in .env}
+  EG_LLM_MODEL: ${EG_LLM_MODEL:?set EG_LLM_MODEL in .env}
+  EG_LLM_API_KEY: ${EG_LLM_API_KEY:-}
+  EG_LLM_SESSION_PREFIX: ${EG_LLM_SESSION_PREFIX:-eg}
+  # Legacy Jev decision-model settings. The workflows no longer call Jev
+  # (lib/contracts.cjs fallbackDecisions replaced it); kept optional.
+  EG_JEV_URL: ${EG_JEV_URL:-}
+  EG_JEV_MODEL: ${EG_JEV_MODEL:-jev-1.13-free}
+  EG_JEV_API_KEY: ${EG_JEV_API_KEY:-}
+  EG_JEV_ENABLED: ${EG_JEV_ENABLED:-true}
+  EG_JEV_MIN_CONFIDENCE: ${EG_JEV_MIN_CONFIDENCE:-0.55}
+  WAHA_API_KEY: ${WAHA_API_KEY:?set WAHA_API_KEY in .env}
+  WEBHOOK_SHARED_SECRET: ${WEBHOOK_SHARED_SECRET:?set WEBHOOK_SHARED_SECRET in .env}
+  AGENCY_NAME: ${AGENCY_NAME:-Endow Global Education}
+  AGENCY_TIMEZONE: ${AGENCY_TIMEZONE:-Asia/Dhaka}
+  EG_ADMIN_TOKEN: ${EG_ADMIN_TOKEN:-}
+  EG_OPS_WEBHOOK_URL: ${EG_OPS_WEBHOOK_URL:-}
+  EG_OPS_ALERT_URL: ${EG_OPS_ALERT_URL:-}
+  EG_OPS_HEARTBEAT_URL: ${EG_OPS_HEARTBEAT_URL:-}
+  EG_INTERNAL_TOKEN: ${EG_INTERNAL_TOKEN:-}
+  EG_LEAD_SYNC_ENABLED: ${EG_LEAD_SYNC_ENABLED:-true}
+  EG_LEAD_API_URL: ${EG_LEAD_API_URL:-}
+  EG_LEAD_API_TOKEN: ${EG_LEAD_API_TOKEN:-}
+  EG_LEAD_SYNC_ON: ${EG_LEAD_SYNC_ON:-final,update}
+  EG_LEAD_SOURCE_SLUG: ${EG_LEAD_SOURCE_SLUG:-whatsapp}
+  EG_LEAD_SOURCE_ID: ${EG_LEAD_SOURCE_ID:-}
+  EG_LEAD_CAMPAIGN: ${EG_LEAD_CAMPAIGN:-}
+  EG_LEAD_BRANCH_REF: ${EG_LEAD_BRANCH_REF:-}
+  EG_LEAD_BRANCH_ID: ${EG_LEAD_BRANCH_ID:-}
+  EG_LEAD_COLLECTED_BY_REF: ${EG_LEAD_COLLECTED_BY_REF:-}
+  EG_LEAD_COLLECTED_BY_ID: ${EG_LEAD_COLLECTED_BY_ID:-}
+  EG_LEAD_SYNC_MAX_ATTEMPTS: ${EG_LEAD_SYNC_MAX_ATTEMPTS:-4}
+  EG_LEAD_SYNC_TIMEOUT_MS: ${EG_LEAD_SYNC_TIMEOUT_MS:-10000}
+  EG_LEAD_INCLUDE_META: ${EG_LEAD_INCLUDE_META:-true}
+  EG_LEAD_STRICT_ENUMS: ${EG_LEAD_STRICT_ENUMS:-false}
+  EG_MAX_QUESTIONS_PER_MESSAGE: ${EG_MAX_QUESTIONS_PER_MESSAGE:-3}
+  EG_PACK_QUESTIONS: ${EG_PACK_QUESTIONS:-false}
+  EG_DEBOUNCE_MS: ${EG_DEBOUNCE_MS:-3500}
+  EG_DEBOUNCE_WINDOW_MS: ${EG_DEBOUNCE_WINDOW_MS:-60000}
+  EG_WAHA_PRESENCE_ENABLED: ${EG_WAHA_PRESENCE_ENABLED:-true}
+  EG_QUIET_HOURS_START: ${EG_QUIET_HOURS_START:-22}
+  EG_QUIET_HOURS_END: ${EG_QUIET_HOURS_END:-9}
+  EG_QUIET_HOURS_OFFSET_MIN: ${EG_QUIET_HOURS_OFFSET_MIN:-360}
+  EG_DUTY_HOURS_ENABLED: ${EG_DUTY_HOURS_ENABLED:-true}
+  EG_DUTY_HOURS_START: ${EG_DUTY_HOURS_START:-9}
+  EG_DUTY_HOURS_END: ${EG_DUTY_HOURS_END:-18}
+  EG_DUTY_OFF_DAYS: ${EG_DUTY_OFF_DAYS:-FRI}
+  EG_MEDIA_AI_ENABLED: ${EG_MEDIA_AI_ENABLED:-false}
+  EG_FX_BDT_PER_KRW: ${EG_FX_BDT_PER_KRW:-}
+  EG_FX_USD_PER_KRW: ${EG_FX_USD_PER_KRW:-}
+  EG_REPLY_MAX_CHARS: ${EG_REPLY_MAX_CHARS:-700}
+  EG_MAX_EXTRACT_ATTEMPTS: ${EG_MAX_EXTRACT_ATTEMPTS:-2}
+  EG_ASK_SAME_FIELD_MAX: ${EG_ASK_SAME_FIELD_MAX:-3}
+  EG_RATE_CHAT_PER_MIN: ${EG_RATE_CHAT_PER_MIN:-6}
+  EG_RATE_CHAT_PER_10MIN: ${EG_RATE_CHAT_PER_10MIN:-25}
+  EG_RATE_GLOBAL_PER_MIN: ${EG_RATE_GLOBAL_PER_MIN:-60}
+  EG_DUPLICATE_WINDOW: ${EG_DUPLICATE_WINDOW:-5}
+  EG_WARNING_COOLDOWN_MIN: ${EG_WARNING_COOLDOWN_MIN:-30}
+  EG_PAUSE_HOURS: ${EG_PAUSE_HOURS:-24}
+  EG_ASSIGN_LOCK_TTL_SEC: ${EG_ASSIGN_LOCK_TTL_SEC:-90}
+  # Per-conversation processing lease. Separate from the assignment lock: it
+  # must outlast the slowest legitimate turn (extract + eligibility + assign + reply).
+  EG_LEASE_TTL_SEC: ${EG_LEASE_TTL_SEC:-180}
+  EG_ASSIGN_UNASSIGNED_RETRY_MIN: ${EG_ASSIGN_UNASSIGNED_RETRY_MIN:-15}
+  EG_ASSIGN_SLA_HOURS: ${EG_ASSIGN_SLA_HOURS:-4}
+  EG_COUNSELOR_NOTIFY_ENABLED: ${EG_COUNSELOR_NOTIFY_ENABLED:-true}
+  EG_FOLLOWUP_HOURS: ${EG_FOLLOWUP_HOURS:-24}
+  EG_FOLLOWUP_MAX: ${EG_FOLLOWUP_MAX:-3}
+  EG_IDLE_CLOSE_HOURS: ${EG_IDLE_CLOSE_HOURS:-72}
+  EG_RETENTION_DAYS: ${EG_RETENTION_DAYS:-90}
+  EG_RETENTION_CLOSED_DAYS: ${EG_RETENTION_CLOSED_DAYS:-365}
+  EG_ORCH_TIMEOUT_MS: ${EG_ORCH_TIMEOUT_MS:-12000}
+  EG_SHEET_ID: ${EG_SHEET_ID:-}
+  EG_DRY_RUN: ${EG_DRY_RUN:-false}
+
+services:
+  # --------------------------------------------------------------------------
+  # Reverse proxy + automatic TLS. The only service exposed to the internet.
+  # --------------------------------------------------------------------------
+  caddy:
+    image: caddy:2-alpine
+    <<: *restart
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"          # HTTP/3
+    environment:
+      N8N_HOST: ${N8N_HOST:?set N8N_HOST in .env}
+      WAHA_HOST: ${WAHA_HOST:?set WAHA_HOST in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      n8n:
+        condition: service_started
+      waha:
+        condition: service_started
+    networks: [edge]
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # --------------------------------------------------------------------------
+  # n8n — the orchestration brain. Owns the workflows, credentials and state.
+  # Queue mode: `n8n` serves the editor/webhooks, `n8n-worker` executes jobs.
+  # --------------------------------------------------------------------------
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:3.4.1
+    <<: *restart
+    command: start
+    environment: *n8n-environment
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro     # import source, not executed from here
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks: [edge, internal]
+    logging: *logging
+
+  # Workers pull jobs from Redis. `--concurrency=10` matches the production
+  # limit; scale replicas with `docker compose up -d --scale n8n-worker=3`.
+  n8n-worker:
+    image: docker.n8n.io/n8nio/n8n:3.4.1
+    <<: *restart
+    command: worker --concurrency=10
+    environment: *n8n-environment
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      n8n:
+        condition: service_started
+    # `edge` gives the worker outbound internet (Google Sheet, LLM, CRM);
+    # `internal` reaches Postgres/Redis/WAHA. Internal-only would hang fetches.
+    networks: [edge, internal]
+    logging: *logging
+
+  # --------------------------------------------------------------------------
+  # WAHA — WhatsApp HTTP API. Runs a real WhatsApp Web session (WEBJS engine).
+  # The session lives in /app/.sessions; losing the volume means re-scanning QR.
+  # --------------------------------------------------------------------------
+  waha:
+    # Pinned to the digest that was running when this was written (was :latest,
+    # which could change the webhook payload shape on any `docker compose pull`).
+    image: devlikeapro/waha@sha256:2fc1787ddbd343ed2e7d59482846d1b22aa5ca134e29aa8d42d0e88c54e24779
+    <<: *restart
+    environment:
+      TZ: ${TZ:-UTC}
+      # --- API auth: every call needs X-Api-Key: $WAHA_API_KEY ---
+      WHATSAPP_API_KEY: ${WAHA_API_KEY:?set WAHA_API_KEY in .env}
+      # --- dashboard (human access to QR + event monitor) ---
+      WAHA_DASHBOARD_ENABLED: "true"
+      WAHA_DASHBOARD_USERNAME: ${WAHA_DASHBOARD_USERNAME:-admin}
+      WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD:?set WAHA_DASHBOARD_PASSWORD in .env}
+      # --- engine ---
+      WHATSAPP_DEFAULT_ENGINE: WEBJS
+      WAHA_LOG_LEVEL: info
+      # public base URL, used in media links returned by the API
+      WAHA_BASE_URL: https://${WAHA_HOST:?set WAHA_HOST in .env}
+      # --- global webhook: this is how inbound messages reach n8n ---
+      # Internal docker hostname, not the public domain: the two containers
+      # share a network, so a public URL would hairpin out to the internet and
+      # back (DNS + TLS handshake) on every single inbound message.
+      WHATSAPP_HOOK_URL: http://n8n:5678/webhook/eg-inbound
+      # `message` = inbound user messages; `message.any` = detects an agent
+      # replying from the phone (fromMe + source=app) so the bot can go quiet;
+      # `session.status` = FAILED/STOPPED + reachout-timelock/capping signals.
+      WHATSAPP_HOOK_EVENTS: message,message.any,call.received,session.status
+      WHATSAPP_HOOK_CUSTOM_HEADERS: X-EG-Token:${WEBHOOK_SHARED_SECRET:?set WEBHOOK_SHARED_SECRET in .env}
+      WHATSAPP_HOOK_RETRIES_POLICY: exponential
+      WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: "2"
+      WHATSAPP_HOOK_RETRIES_ATTEMPTS: "5"
+    volumes:
+      - waha_sessions:/app/.sessions
+    depends_on:
+      n8n:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - node -e "fetch('http://127.0.0.1:3000/health',{headers:{'X-Api-Key':process.env.WHATSAPP_API_KEY}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    networks: [edge, internal]
+    logging: *logging
+
+  # --------------------------------------------------------------------------
+  # Redis — the queue broker for n8n queue mode. Internal only.
+  # --------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    <<: *restart
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [internal]
+    logging: *logging
+
+  # --------------------------------------------------------------------------
+  # Postgres — n8n's metadata in schema `public`, EduBot's data in `edubot`.
+  # Never exposed to the internet. Reached only by n8n.
+  # --------------------------------------------------------------------------
+  postgres:
+    image: postgres:17-alpine
+    <<: *restart
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-edubot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: n8n
+      POSTGRES_INITDB_ARGS: --data-checksums
+      TZ: ${TZ:-UTC}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - max_connections=100
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-edubot} -d n8n"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [internal]
+    logging: *logging
+
+# ----------------------------------------------------------------------------
+networks:
+  edge:        # internet-facing path: caddy ↔ n8n ↔ waha
+    driver: bridge
+  internal:    # data path: n8n ↔ postgres, plus waha API calls
+    driver: bridge
+    internal: true   # no route to the internet; images must be pre-pulled
+
+volumes:
+  caddy_data:
+  caddy_config:
+  n8n_data:
+  waha_sessions:
+  redis_data:
+  pgdata:

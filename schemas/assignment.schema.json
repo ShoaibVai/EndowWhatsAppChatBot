@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://endow.example/schemas/assignment.schema.json",
+  "title": "Counselor assignment result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action"],
+  "properties": {
+    "action": { "enum": ["assign", "queue", "existing", "busy", "error"] },
+    "assignment": {
+      "type": "object",
+      "required": ["assignment_id", "student_id", "status"],
+      "properties": {
+        "assignment_id": { "type": "string" },
+        "student_id": { "type": "string" },
+        "conversation_id": { "type": "string" },
+        "counselor_id": { "type": "string" },
+        "program": { "type": "string" },
+        "status": { "enum": ["queued", "assigned", "active", "closed", "reassigned", "cancelled"] },
+        "reason": { "type": "string" },
+        "assigned_by": { "type": "string" },
+        "assigned_at_ms": { "type": "number" },
+        "sla_due_ms": { "type": "number" },
+        "closed_at_ms": { "type": "number" },
+        "notes": { "type": "string" },
+        "created_at": { "type": "string" },
+        "version": { "type": "number" }
+      }
+    },
+    "counselor": { "type": ["object", "null"] },
+    "load": { "type": ["number", "null"] },
+    "reason": { "type": "string" },
+    "candidates": { "type": "array" },
+    "error": { "type": "string" }
+  }
+}

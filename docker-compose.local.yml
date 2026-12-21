@@ -1,0 +1,77 @@
+# ============================================================================
+#  Endow Global Education — LOCAL override
+#
+#  Usage:
+#    docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+#
+#  Differences from production:
+#    · Caddy is disabled — no ACME, no DNS, no TLS on a laptop.
+#    · n8n and WAHA bind to 127.0.0.1 only, never the LAN.
+#    · WAHA posts to n8n over the Docker network by service name, so no
+#      tunnel or public URL is needed.
+#    · Postgres, n8n, WAHA and the environment knobs are identical to prod.
+#
+#  NOT covered here: TLS issuance, real DNS, WAHA retry timing under a slow
+#  public endpoint, and anti-ban behaviour at volume. Those need the VPS.
+# ============================================================================
+
+services:
+  # Production-only: cannot obtain a certificate for a hostname that does not
+  # resolve to this machine, and it would shadow ports 80/443.
+  caddy:
+    profiles:
+      - production-only
+
+  n8n:
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PROTOCOL: http
+      WEBHOOK_URL: http://localhost:5678/
+      N8N_EDITOR_BASE_URL: http://localhost:5678
+      N8N_PROXY_HOPS: "0"
+      # n8n sets Secure cookies when it believes it is on HTTPS; over plain
+      # http on localhost that would break the login form.
+      N8N_SECURE_COOKIE: "false"
+
+  waha:
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      WAHA_BASE_URL: http://localhost:3000
+      # Container-to-container, so the webhook works with no public URL.
+      WHATSAPP_HOOK_URL: http://n8n:5678/webhook/eg-inbound
+
+  # --------------------------------------------------------------------------
+  #  Deterministic stand-in for Jev + the wording model. Optional:
+  #     docker compose -f docker-compose.yml -f docker-compose.local.yml \
+  #       --profile mock up -d
+  #  Then set in .env:
+  #     EG_LLM_BASE_URL=http://mock-ai:8080/go
+  #     EG_LLM_MODEL=mock
+  #     EG_JEV_URL=http://mock-ai:8080/systemone/v1/systemone
+  #     EG_JEV_MODEL=jev-1.13-free
+  #     EG_LLM_API_KEY=mock
+  #     EG_JEV_API_KEY=mock
+  #  and recreate n8n.
+  # --------------------------------------------------------------------------
+  mock-ai:
+    image: node:22-alpine
+    profiles:
+      - mock
+    restart: unless-stopped
+    command: ["node", "/app/mock-ai.mjs"]
+    volumes:
+      - ./tools:/app:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    networks: [edge]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

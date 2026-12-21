@@ -1,0 +1,173 @@
+[
+  {
+    "counselor_id": "CNS-RONY",
+    "name": "Rafiqul Islam Rony",
+    "email": "rony@example.com",
+    "phone": "01700000201",
+    "wa_number": "01700000201",
+    "programs": [
+      "MASTER"
+    ],
+    "languages": [
+      "bn",
+      "en",
+      "banglish"
+    ],
+    "max_capacity": 25,
+    "active_assignments": 0,
+    "active": true,
+    "priority": 10,
+    "last_assigned_ms": 0,
+    "timezone": "Asia/Dhaka",
+    "is_sample": false,
+    "notes": "Masters desk."
+  },
+  {
+    "counselor_id": "CNS-ANIS",
+    "name": "Anisur Rahman",
+    "email": "anis@example.com",
+    "phone": "01700000202",
+    "wa_number": "01700000202",
+    "programs": [
+      "BACHELOR",
+      "EAP",
+      "KLP"
+    ],
+    "languages": [
+      "bn",
+      "en",
+      "banglish"
+    ],
+    "max_capacity": 25,
+    "active_assignments": 0,
+    "active": true,
+    "priority": 10,
+    "last_assigned_ms": 0,
+    "timezone": "Asia/Dhaka",
+    "is_sample": false,
+    "notes": "Bachelors and language programmes."
+  },
+  {
+    "counselor_id": "CNS-SABBIR",
+    "name": "Sabbir Hossain",
+    "email": "sabbir@example.com",
+    "phone": "01700000203",
+    "wa_number": "01700000203",
+    "programs": [
+      "MASTER"
+    ],
+    "languages": [
+      "bn",
+      "en",
+      "banglish"
+    ],
+    "max_capacity": 25,
+    "active_assignments": 0,
+    "active": true,
+    "priority": 10,
+    "last_assigned_ms": 0,
+    "timezone": "Asia/Dhaka",
+    "is_sample": false,
+    "notes": "Masters desk."
+  },
+  {
+    "counselor_id": "CNS-NAYEEM",
+    "name": "Nayeem Islam",
+    "email": "nayeem@example.com",
+    "phone": "01700000204",
+    "wa_number": "01700000204",
+    "programs": [
+      "MASTER"
+    ],
+    "languages": [
+      "bn",
+      "en",
+      "banglish"
+    ],
+    "max_capacity": 25,
+    "active_assignments": 0,
+    "active": true,
+    "priority": 10,
+    "last_assigned_ms": 0,
+    "timezone": "Asia/Dhaka",
+    "is_sample": false,
+    "notes": "Masters desk."
+  },
+  {
+    "counselor_id": "CNS-FARZANA",
+    "name": "Farzana Akter",
+    "email": "farzana@example.com",
+    "phone": "01700000205",
+    "wa_number": "01700000205",
+    "programs": [
+      "BACHELOR",
+      "EAP",
+      "KLP"
+    ],
+    "languages": [
+      "bn",
+      "en",
+      "banglish"
+    ],
+    "max_capacity": 25,
+    "active_assignments": 0,
+    "active": true,
+    "priority": 10,
+    "last_assigned_ms": 0,
+    "timezone": "Asia/Dhaka",
+    "is_sample": false,
+    "notes": "Bachelors and language programmes."
+  },
+  {
+    "counselor_id": "CNS-NUSRAT",
+    "name": "Nusrat Jahan",
+    "email": "nusrat@example.com",
+    "phone": "01700000206",
+    "wa_number": "01700000206",
+    "programs": [
+      "EAP",
+      "KLP",
+      "BACHELOR",
+      "MASTER",
+      "PHD"
+    ],
+    "languages": [
+      "bn",
+      "en",
+      "banglish"
+    ],
+    "max_capacity": 25,
+    "active_assignments": 0,
+    "active": true,
+    "priority": 10,
+    "last_assigned_ms": 0,
+    "timezone": "Asia/Dhaka",
+    "is_sample": false,
+    "notes": "Programme list not specified in the source sheet; currently eligible for all programmes."
+  },
+  {
+    "counselor_id": "CNS-SUMAIYA",
+    "name": "Sumaiya Akter",
+    "email": "sumaiya@example.com",
+    "phone": "01700000207",
+    "wa_number": "01700000207",
+    "programs": [
+      "BACHELOR",
+      "EAP",
+      "KLP"
+    ],
+    "languages": [
+      "bn",
+      "en",
+      "banglish"
+    ],
+    "max_capacity": 25,
+    "active_assignments": 0,
+    "active": true,
+    "priority": 10,
+    "last_assigned_ms": 0,
+    "timezone": "Asia/Dhaka",
+    "is_sample": false,
+    "notes": "Bachelors and language programmes."
+  }
+]

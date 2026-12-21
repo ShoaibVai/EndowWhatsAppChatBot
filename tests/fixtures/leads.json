@@ -1,0 +1,504 @@
+{
+  "fixtures": [
+    {
+      "id": "fresh_hi",
+      "title": "Fresh lead, greeting only, then piecemeal",
+      "phone": "8801700000101",
+      "messages": [
+        "hi",
+        "I completed HSC in 2022 with GPA 4.50/5",
+        "SSC 2020, 4.40 out of 5",
+        "I want to do a bachelor's in computer science",
+        "I'm from Bangladesh",
+        "no IELTS yet",
+        "March 2027",
+        "15 August 2003",
+        "My name is Rafiul Islam",
+        "my WhatsApp number is 01710000101"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "field": "Computer Science",
+        "country": "Bangladesh",
+        "intake": "2027-03",
+        "final": true,
+        "counselor": true
+      }
+    },
+    {
+      "id": "all_in_one",
+      "title": "Everything in one long message",
+      "phone": "8801700000102",
+      "messages": [
+        "Hi, I'm Nusrat Jahan. I want to do a bachelor's in business administration in Korea. I'm from Bangladesh. HSC 2021 GPA 4.83/5, SSC 2019 4.72/5. I have IELTS 6.5. March 2027 intake. DOB 12 May 2004. My WhatsApp number is 01710000102."
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "field": "Business Administration",
+        "country": "Bangladesh",
+        "intake": "2027-03",
+        "english": "IELTS",
+        "final": true,
+        "counselor": true,
+        "maxBotTurns": 2
+      }
+    },
+    {
+      "id": "piecemeal",
+      "title": "One fact per message, ten turns",
+      "phone": "8801700000103",
+      "messages": [
+        "hello",
+        "I finished my bachelor's in 2023 with CGPA 3.62/4",
+        "I want a master's in data science",
+        "from Nepal",
+        "HSC 2019 GPA 4.6/5",
+        "IELTS 6.5",
+        "March 2027",
+        "2001-02-19",
+        "my name is Suman Shrestha"
+      ],
+      "expect": {
+        "level": "MASTERS",
+        "field": "Data Science",
+        "country": "Nepal",
+        "bachelor": 3.62,
+        "english": "IELTS",
+        "final": true,
+        "counselor": true
+      }
+    },
+    {
+      "id": "bachelors_ssc_hsc",
+      "title": "Bachelor's applicant with both school results",
+      "phone": "8801700000104",
+      "messages": [
+        "bachelor in electrical engineering",
+        "Bangladesh",
+        "HSC 2021 GPA 4.83/5",
+        "SSC 2019 GPA 4.72/5",
+        "no IELTS",
+        "March 2027",
+        "2003-06-30",
+        "name is Anisur Rahman"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "field": "Electrical Engineering",
+        "hsc": 4.83,
+        "ssc": 4.72,
+        "final": true
+      }
+    },
+    {
+      "id": "masters_cgpa",
+      "title": "Master's applicant with bachelor CGPA",
+      "phone": "8801700000105",
+      "messages": [
+        "I completed my bachelor's in computer science in 2022 and now want a master's",
+        "CGPA 3.62 out of 4",
+        "Bangladesh",
+        "HSC 2019 GPA 4.7/5",
+        "IELTS 6.5",
+        "March 2027",
+        "12/05/2000",
+        "My name is Jubair Amin"
+      ],
+      "expect": {
+        "level": "MASTERS",
+        "field": "Computer Science",
+        "bachelor": 3.62,
+        "final": true
+      }
+    },
+    {
+      "id": "phd_applicant",
+      "title": "PhD applicant with master's and bachelor's",
+      "phone": "8801700000106",
+      "messages": [
+        "I want to apply for a PhD in biotechnology",
+        "from India",
+        "Master's 2022 CGPA 3.8/4",
+        "Bachelor 2019 CGPA 3.6/4",
+        "IELTS 7",
+        "March 2027",
+        "1996-04-11",
+        "name is Ananya Rao"
+      ],
+      "expect": {
+        "level": "PHD",
+        "field": "Biotechnology",
+        "masters": 3.8,
+        "bachelor": 3.6,
+        "final": true
+      }
+    },
+    {
+      "id": "eap_applicant",
+      "title": "EAP applicant, no English score",
+      "phone": "8801700000107",
+      "messages": [
+        "eap",
+        "from Bangladesh",
+        "HSC 2023 GPA 4.0/5",
+        "SSC 2021 GPA 4.2/5",
+        "no english test",
+        "March 2027",
+        "2005-01-20",
+        "name is Farhan Kabir"
+      ],
+      "expect": {
+        "level": "EAP",
+        "final": true,
+        "counselor": true
+      }
+    },
+    {
+      "id": "klp_applicant",
+      "title": "KLP applicant switching from TOIPK uncertainty",
+      "phone": "8801700000108",
+      "messages": [
+        "I want to learn Korean first, KLP",
+        "Bangladesh",
+        "HSC 2022 4.5/5",
+        "SSC 2020 4.3/5",
+        "I don't have TOPIK, and no IELTS yet",
+        "June 2027",
+        "2004-09-09",
+        "name is Mehedi Hasan",
+        "my WhatsApp number is 01710000108"
+      ],
+      "expect": {
+        "level": "KLP",
+        "intake": "2027-06",
+        "final": true
+      }
+    },
+    {
+      "id": "no_english_test",
+      "title": "No English test at all",
+      "phone": "8801700000109",
+      "messages": [
+        "bachelor's in nursing from Bangladesh",
+        "HSC 2020 GPA 4.6/5",
+        "SSC 2018 GPA 4.5/5",
+        "I haven't taken IELTS and I'm not planning to yet",
+        "March 2027",
+        "2002-03-03",
+        "name is Sadia Sultana"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "english": "none",
+        "final": true
+      }
+    },
+    {
+      "id": "cefr_score",
+      "title": "CEFR instead of IELTS",
+      "phone": "8801700000110",
+      "messages": [
+        "bachelor in business",
+        "Bangladesh",
+        "HSC 2021 4.7/5",
+        "SSC 2019 4.6/5",
+        "my English is CEFR B2",
+        "March 2027",
+        "2003-11-11",
+        "name is Arif Hossain"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "english": "CEFR",
+        "final": true
+      }
+    },
+    {
+      "id": "moi_student",
+      "title": "MOI / English medium student",
+      "phone": "8801700000111",
+      "messages": [
+        "masters in public health",
+        "from Sri Lanka",
+        "bachelor 2021 CGPA 3.4/4",
+        "HSC 2018 GPA 4.5/5",
+        "my medium of instruction was English (MOI)",
+        "March 2027",
+        "1999-07-07",
+        "name is Dilini Perera"
+      ],
+      "expect": {
+        "level": "MASTERS",
+        "english": "MOI",
+        "final": true
+      }
+    },
+    {
+      "id": "low_gpa",
+      "title": "Low GPA failing the programme minimum",
+      "phone": "8801700000112",
+      "messages": [
+        "bachelor in engineering",
+        "Bangladesh",
+        "HSC 2021 GPA 3.0/5",
+        "SSC 2019 GPA 3.2/5",
+        "IELTS 5.5",
+        "March 2027",
+        "2003-04-04",
+        "name is Rakib Khan"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "hsc": 3,
+        "final": true,
+        "eligibility": "Not Eligible"
+      }
+    },
+    {
+      "id": "ambiguous_gpa",
+      "title": "Ambiguous input: 4.5/5, then 3.5 with no scale",
+      "phone": "8801700000113",
+      "messages": [
+        "bachelor in accounting",
+        "I'm Bangladeshi",
+        "HSC 2021, 4.5 out of 5",
+        "SSC 2019, 3.5",
+        "out of 5",
+        "no IELTS",
+        "March 2027",
+        "2003-12-01",
+        "name is Hasan Mahmud"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "ssc": 3.5,
+        "final": true
+      }
+    },
+    {
+      "id": "mistyped_year",
+      "title": "Impossible year, then a correction",
+      "phone": "8801700000114",
+      "messages": [
+        "bachelor in chemistry from Bangladesh",
+        "HSC 20022 GPA 4.5/5",
+        "sorry, 2022, GPA 4.5/5",
+        "SSC 2020 4.4/5",
+        "no IELTS",
+        "March 2027",
+        "2004-02-02",
+        "name is Nabila Akter"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "hscYear": 2022,
+        "final": true
+      }
+    },
+    {
+      "id": "changes_level",
+      "title": "Changes answer midway: bachelor's to master's",
+      "phone": "8801700000115",
+      "messages": [
+        "bachelor in computer science",
+        "Bangladesh",
+        "actually make it master's",
+        "my bachelor's was 2022, CGPA 3.7/4",
+        "HSC 2018 GPA 4.8/5",
+        "IELTS 6.5",
+        "March 2027",
+        "2000-10-10",
+        "name is Imran Chowdhury"
+      ],
+      "expect": {
+        "level": "MASTERS",
+        "bachelor": 3.7,
+        "final": true
+      }
+    },
+    {
+      "id": "bangla_conversation",
+      "title": "Full Bangla conversation",
+      "phone": "8801700000116",
+      "messages": [
+        "হ্যালো, আমি কোরিয়ায় ব্যাচেলর করতে চাই",
+        "কম্পিউটার সায়েন্স",
+        "বাংলাদেশ থেকে",
+        "HSC 2021, GPA 4.8/5",
+        "SSC 2019, GPA 4.7/5",
+        "IELTS নেই",
+        "মার্চ ২০২৭",
+        "২০০৩-০৫-০৫",
+        "আমার নাম রাকিব হাসান"
+      ],
+      "language": "bn",
+      "expect": {
+        "level": "BACHELORS",
+        "field": "Computer Science",
+        "final": true,
+        "language": "bn"
+      }
+    },
+    {
+      "id": "banglish_typos",
+      "title": "Banglish with typos",
+      "phone": "8801700000117",
+      "messages": [
+        "ami masters korte chai",
+        "CSE te",
+        "dhaka theke",
+        "bachelor 2022, cgpa 3.45/4",
+        "HSC 2018, 4.5/5",
+        "ielts 6.0",
+        "march 2027",
+        "12 may 2000",
+        "amar nam Fahim Rahman",
+        "my WhatsApp number is 01710000117"
+      ],
+      "expect": {
+        "level": "MASTERS",
+        "final": true
+      }
+    },
+    {
+      "id": "off_topic_detours",
+      "title": "Off-topic detours, then returns to the flow",
+      "phone": "8801700000118",
+      "messages": [
+        "bachelor in civil engineering",
+        "how much are the fees?",
+        "Bangladesh",
+        "what about the visa?",
+        "HSC 2021 4.6/5",
+        "SSC 2019 4.5/5",
+        "IELTS 6.0",
+        "name is Shahriar Alam",
+        "2003-08-08",
+        "any scholarships?",
+        "what is the deadline?",
+        "March 2027",
+        "my WhatsApp number is 01710000118"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "final": true,
+        "answeredTopics": [
+          "fees",
+          "visa",
+          "scholarship",
+          "deadline"
+        ]
+      }
+    },
+    {
+      "id": "impatient_short",
+      "title": "Impatient one-word replies",
+      "phone": "8801700000119",
+      "messages": [
+        "ok",
+        "hm",
+        "?",
+        "bachelor",
+        "just tell me which uni"
+      ],
+      "expect": {
+        "handoff": true,
+        "answeredTopics": [
+          "university"
+        ]
+      }
+    },
+    {
+      "id": "returning_lead",
+      "title": "Returning lead who messaged yesterday",
+      "phone": "8801700000120",
+      "seedText": "Bachelor's in Computer Science from Bangladesh, HSC 2021 4.83/5, SSC 2019 4.72/5, IELTS 6.5, March 2027, DOB 12 May 2004, name is Shoaib Ahmed",
+      "seedHoursAgo": 26,
+      "messages": [
+        "hi, any update on my application?"
+      ],
+      "expect": {
+        "handoff": true,
+        "noReask": true,
+        "maxBotTurns": 2
+      }
+    },
+    {
+      "id": "yes_then_scholarship",
+      "title": "\"Yes that's right, now what about scholarships?\" after the summary",
+      "phone": "8801700000121",
+      "messages": [
+        "Bachelor's in computer science from Bangladesh, HSC 2021 4.83/5, SSC 2019 4.72/5, IELTS 6.5, March 2027, DOB 12 May 2004, name is Shoaib Ahmed, my WhatsApp number is 01710000121",
+        "yes that's right, now what about scholarships?"
+      ],
+      "expect": {
+        "handoff": true,
+        "answeredTopics": [
+          "scholarship"
+        ],
+        "noSummaryReplay": true
+      }
+    },
+    {
+      "id": "voice_note",
+      "title": "Voice note, then text",
+      "phone": "8801700000122",
+      "messages": [
+        {
+          "text": "",
+          "kind": "media"
+        },
+        "bachelor in design from Bangladesh",
+        "HSC 2021 4.4/5",
+        "SSC 2019 4.3/5",
+        "no IELTS",
+        "March 2027",
+        "2003-03-03",
+        "name is Tania Islam"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "final": true
+      }
+    },
+    {
+      "id": "emoji_only",
+      "title": "Emoji-only message",
+      "phone": "8801700000123",
+      "messages": [
+        "👍",
+        "bachelor in architecture, Bangladesh",
+        "HSC 2021 4.5/5",
+        "SSC 2019 4.4/5",
+        "IELTS 6.0",
+        "March 2027",
+        "2003-01-01",
+        "name is Rifat Hasan"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "final": true
+      }
+    },
+    {
+      "id": "stop_confirm",
+      "title": "Explicitly says stop asking me to confirm",
+      "phone": "8801700000124",
+      "messages": [
+        "bachelor in economics, Bangladesh",
+        "stop asking me to confirm, just ask what you need",
+        "HSC 2021 4.5/5",
+        "SSC 2019 4.4/5",
+        "IELTS 6.5",
+        "March 2027",
+        "2003-02-02",
+        "name is Sabrina Chowdhury"
+      ],
+      "expect": {
+        "level": "BACHELORS",
+        "final": true,
+        "confirmDisabled": true
+      }
+    }
+  ]
+}

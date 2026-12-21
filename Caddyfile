@@ -1,0 +1,52 @@
+# ============================================================================
+#  Endow Global Education - reverse proxy configuration
+#  Rendered by Caddy from the env vars passed in docker-compose.yml.
+#  {$VAR} is Caddy's own environment substitution syntax.
+# ============================================================================
+{
+	email {$ACME_EMAIL}
+	admin off
+}
+
+# --- n8n editor + webhook receiver -----------------------------------------
+# WAHA posts inbound messages to https://<n8n host>/webhook/eg-inbound, so this
+# hostname must be reachable from the WAHA container and must match WEBHOOK_URL
+# exactly. A mismatch here is the documented cause of silent webhook 404s.
+{$N8N_HOST} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Only the WAHA inbound hook is public. Every other EG webhook is called
+	# over the compose network (http://n8n:5678), so exposing it at the edge
+	# would only create an unauthorised entry point.
+	@internalWebhooks {
+		path /webhook/eg-*
+		not path /webhook/eg-inbound
+	}
+	respond @internalWebhooks "Not found" 404
+
+	# n8n streams execution events over a long-lived connection.
+	reverse_proxy n8n:5678 {
+		flush_interval -1
+	}
+}
+
+# --- WAHA dashboard (QR pairing, event monitor, session state) --------------
+{$WAHA_HOST} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy waha:3000
+}

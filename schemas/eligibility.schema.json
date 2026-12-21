@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://endow.example/schemas/eligibility.schema.json",
+  "title": "Preliminary eligibility result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["category", "program_id", "universities", "missing_fields", "reasons", "summary", "disclaimer", "generated_at"],
+  "properties": {
+    "category": { "enum": ["Eligible", "Potentially Eligible", "Not Eligible", "Insufficient Information"] },
+    "program_id": { "type": "string" },
+    "universities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["university_id", "category", "criteria"],
+        "properties": {
+          "university_id": { "type": "string" },
+          "university_name": { "type": "string" },
+          "program_id": { "type": "string" },
+          "intake": { "type": "string" },
+          "requirement_id": { "type": "string" },
+          "category": { "enum": ["Eligible", "Potentially Eligible", "Not Eligible", "Insufficient Information"] },
+          "criteria": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["code", "label", "status", "mandatory"],
+              "properties": {
+                "code": { "type": "string" },
+                "label": { "type": "string" },
+                "status": { "enum": ["pass", "fail", "missing", "warning", "configuration_error"] },
+                "detail": { "type": "string" },
+                "mandatory": { "type": "boolean" }
+              }
+            }
+          },
+          "reasons": { "type": "array", "items": { "type": "string" } },
+          "missing_fields": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "best": { "type": ["object", "null"] },
+    "missing_fields": { "type": "array", "items": { "type": "string" } },
+    "reasons": { "type": "array", "items": { "type": "string" } },
+    "summary": { "type": "string" },
+    "disclaimer": { "type": "string" },
+    "generated_at": { "type": "string" }
+  }
+}

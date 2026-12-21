@@ -1,0 +1,25 @@
+{
+  "name": "endow-global-korea-admissions",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Endow Global Education — WhatsApp admissions assistant for South Korea (n8n + WAHA + Data Tables + Jev + LLM)",
+  "scripts": {
+    "build": "node tools/build-workflows.mjs",
+    "build:postgres": "node tools/build-workflows.mjs --storage=postgres",
+    "build:external": "node tools/build-workflows.mjs --external-libs",
+    "migrate:postgres": "node tools/migrate-to-postgres.mjs",
+    "build:seeds": "node tools/build-seeds.mjs",
+    "verify": "node tools/verify-workflows.mjs",
+    "test": "node --test \"tests/*.test.cjs\"",
+    "check": "npm run build && npm run verify && npm test",
+    "mock-ai": "node tools/mock-ai.mjs",
+    "deploy": "node tools/deploy-workflows.mjs",
+    "seed": "node tools/seed-runtime.mjs",
+    "fixtures": "node tools/run-fixtures.cjs",
+    "fixtures:live": "node tools/run-fixtures.cjs --live",
+    "dryrun:duty": "node tools/duty-dryrun.cjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
