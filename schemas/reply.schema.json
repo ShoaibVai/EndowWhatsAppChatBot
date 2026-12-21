@@ -1,0 +1,17 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://endow.example/schemas/reply.schema.json",
+  "title": "Wording LLM reply",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reply"],
+  "properties": {
+    "reply": { "type": "string", "minLength": 1, "maxLength": 1200 },
+    "language": { "enum": ["en", "bn", "banglish", "mixed", "other"] },
+    "questions_asked": {
+      "type": "array",
+      "maxItems": 3,
+      "items": { "type": "string" }
+    }
+  }
+}
